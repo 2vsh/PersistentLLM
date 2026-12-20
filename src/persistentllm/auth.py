@@ -164,8 +164,8 @@ def build_authorize_url(*, client_id: str, host_id: str, redirect_uri: str, stat
 # --------------------------------------------------------------------------- loopback server
 
 _DONE_PAGE = b"""<!doctype html><meta charset="utf-8"><title>PersistentLLM</title>
-<body style="font-family:system-ui;margin:3em"><h2>%s</h2><p>You can close this tab and
-return to PersistentLLM.</p></body>"""
+<body style="font-family:system-ui;margin:3em"><h2>%s</h2><p>You can close this tab. Check the
+PersistentLLM window to see whether sign-in finished.</p></body>"""
 
 
 class _CallbackHandler(http.server.BaseHTTPRequestHandler):
@@ -182,7 +182,7 @@ class _CallbackHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
-        self.wfile.write(_DONE_PAGE % (b"Signed in." if ok else b"Sign-in did not finish."))
+        self.wfile.write(_DONE_PAGE % (b"Authorization received." if ok else b"Sign-in did not finish."))
         self.server.result = params
         self.server.done.set()
 
@@ -289,7 +289,11 @@ def login(*, open_browser: Callable[[str], Any] = webbrowser.open, timeout: floa
 
     creds = credentials_from_token_response(issued_client_id, body, previous=None)
     if creds.id_token:
-        claims = verify_id_token(creds.id_token, client_id=issued_client_id, nonce=nonce)
+        try:
+            claims = verify_id_token(creds.id_token, client_id=issued_client_id, nonce=nonce)
+        except (jwt.PyJWTError, httpx.HTTPError) as exc:
+            raise PersistentLLMError(f"Sign-in failed: couldn't verify OpenAI's ID token "
+                                     f"({type(exc).__name__}: {exc}).") from exc
         creds.email = str(claims.get("email", ""))
     save_credentials(creds)
     if not creds.has_plan_scope:
