@@ -136,3 +136,11 @@ def test_list_models_filters_hidden(signed_in):
 
     models = make_client(handler).list_models()
     assert [m.slug for m in models] == ["a"]
+
+
+def test_collect_uses_streamed_items_when_completed_output_is_empty():
+    item = {"type": "function_call", "call_id": "c1", "name": "record_finding", "arguments": "{}"}
+    events = [{"type": "response.output_item.done", "item": item},
+              {"type": "response.completed", "response": {"output": []}}]
+    result = collect(iter(events))
+    assert result.function_calls == [item]

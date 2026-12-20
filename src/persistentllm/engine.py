@@ -244,6 +244,8 @@ class Engine:
                 if task.requests >= task.scope.max_requests:
                     break
                 result = self._call(convo)
+                task.log("response", types=[o.get("type") for o in result.output],
+                         calls=[c.get("name") for c in result.function_calls], text=result.text[:300])
                 if result.text.strip():
                     convo.append({"role": "assistant", "content": result.text})
                 calls = result.function_calls
