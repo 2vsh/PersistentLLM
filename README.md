@@ -6,8 +6,8 @@ A local assistant that keeps working on a task until it is truly done, paid for 
 
 | Step | What | State |
 |---|---|---|
-| 1 | Sign in with ChatGPT, stream replies, handle usage limits | **this version** |
-| 2 | The "keep going" engine: task + scope, loop, checkpoints, resume after limits | planned |
+| 1 | Sign in with ChatGPT, stream replies, handle usage limits | done |
+| 2 | The "keep going" engine: task + scope, loop, checkpoints, resume after limits | **this version** |
 | 3 | Research tools (search, page reading, forums, sources) and a cited final report | planned |
 | 4 | Simple local web page to start and watch tasks | optional |
 
@@ -33,6 +33,28 @@ persistentllm ask "What's the bolt pattern on an S650 Mustang?"
 persistentllm ask --web "Find forum threads about a Whipple on an S650 with a Dark Horse bumper"
 persistentllm logout
 ```
+
+## Run a task until it's done
+
+```bash
+persistentllm run "Research fitment for a Whipple supercharger on an S650 Mustang with a Dark Horse front bumper: OEM and aftermarket options, forum reports, mix-and-match builds, considerations" --scope "keep going until you're very sure, max 5 hours"
+```
+
+- **Scope in plain words.** Put it in `--scope` (or right in the task). The model turns it into stopping rules: "until you're very sure" means a high confidence target, "until returns decline" means stop when rounds stop finding new things, and "5 hours" is a hard time limit.
+- **Scope as settings.** `--hours 5`, `--max-requests 300`, `--until confident,diminishing` (or `time`), `--confidence 0.95`, `--depth quick|thorough|exhaustive`. Settings always win over plain words.
+- **How it works.** Round 1 breaks the task into a plan of questions. Every round after that works the most important open questions, records findings with sources and confidence, adds follow-up questions, and ends with an honest self-check of its confidence and the gaps left. It stops when your scope says so, then writes a detailed report with sources, risks, conflicting info and open questions.
+- **Nothing is lost.** Everything is saved as it happens. Ctrl+C stops it, and `persistentllm resume ID` continues it. When your ChatGPT usage limit is hit, it waits (30, then 60, then 120 minutes) and carries on. Waiting doesn't count against your time limit. Use `--no-wait` to pause and exit instead.
+
+```bash
+persistentllm tasks          # list tasks
+persistentllm show ID        # plan, findings, remaining gaps (an ID prefix works)
+persistentllm resume ID      # continue; --hours 2 gives it 2 more hours
+persistentllm report ID      # print the final report
+```
+
+Each task's files are in `<data folder>/tasks/<ID>/`: `task.json` (state), `log.jsonl` (what happened), `report.md`.
+
+Research tools (step 3) aren't in yet. For now the model relies on OpenAI's built-in web search when your plan allows it, and otherwise on what it knows, and it marks unverified claims as low confidence.
 
 ## How the ChatGPT connection works
 
