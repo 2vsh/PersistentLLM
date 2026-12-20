@@ -6,6 +6,13 @@
   persistentllm ask "question"   Ask one question (add --web to allow web search)
   persistentllm check            Run a quick end-to-end check, including web search
   persistentllm logout           Sign out and revoke this app's access
+
+  persistentllm run "task" [--scope "plain words"] [--hours N] [--until confident|diminishing|time]
+                                 Work on a task until it is truly done
+  persistentllm tasks            List your tasks
+  persistentllm show ID          Show a task's progress, plan and findings
+  persistentllm resume ID        Continue a stopped or paused task
+  persistentllm report ID        Print a finished task's report
 """
 
 from __future__ import annotations
@@ -15,7 +22,10 @@ import sys
 import time
 
 from . import auth, storage
+from . import tasks as T
 from .client import PlanClient
+from .engine import Engine, start_task
+from .scope import STOP_RULES, interpret
 from .errors import PersistentLLMError, UsageLimitReached, hint
 
 SETTINGS_FILE = "settings.json"
@@ -155,6 +165,95 @@ def cmd_check(args: argparse.Namespace) -> None:
     print("All checks passed." if ok else "Some checks failed (see above).")
 
 
+def _engine(task: T.Task, client: PlanClient, args: argparse.Namespace) -> Engine:
+    return Engine(task, client.respond, on_event=lambda m: print(m, flush=True),
+                  wait_on_limit=not getattr(args, "no_wait", False))
+
+
+def _finish(task: T.Task) -> None:
+    if task.status == T.FINISHED:
+        print(f"\nFinished: {task.stop_reason}.")
+        print(f"Report: {task.folder / 'report.md'}")
+        print(f"Read it with: persistentllm report {task.id}")
+    elif task.status == T.WAITING:
+        print(f"\nPaused. Resume with: persistentllm resume {task.id}")
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    overrides = {"max_hours": args.hours, "max_requests": args.max_requests,
+                 "confidence": args.confidence, "depth": args.depth,
+                 "stop_rules": args.until.split(",") if args.until else None}
+    with PlanClient() as client:
+        model = _pick_model(client, args.model)
+        print("Reading your scope...", flush=True)
+        scope = interpret(args.goal, args.scope or "", overrides, client.respond, model)
+        task = start_task(args.goal, scope, model, web_search=not args.no_web)
+        print(f"Task id: {task.id}")
+        print(f"Files: {task.folder}")
+        try:
+            task = _engine(task, client, args).run()
+        except KeyboardInterrupt:
+            print(f"\nStopped. Everything so far is saved. Resume with: persistentllm resume {task.id}")
+            return
+    _finish(task)
+
+
+def cmd_resume(args: argparse.Namespace) -> None:
+    task = T.load_task(args.id)
+    if task.status == T.FINISHED:
+        print(f"{task.id} is already finished. Read it with: persistentllm report {task.id}")
+        return
+    if args.hours:
+        task.scope.max_hours = task.active_seconds / 3600 + args.hours
+        task.save()
+    with PlanClient() as client:
+        try:
+            task = _engine(task, client, args).run()
+        except KeyboardInterrupt:
+            print(f"\nStopped. Resume with: persistentllm resume {task.id}")
+            return
+    _finish(task)
+
+
+def cmd_tasks(_args: argparse.Namespace) -> None:
+    items = T.list_tasks()
+    if not items:
+        print("No tasks yet. Start one with: persistentllm run \"your task\"")
+        return
+    for t in items:
+        print(f"{t.id:55} {t.status:18} round {t.rounds:3}  {len(t.findings):4} findings  "
+              f"{t.last_confidence:.0%}")
+
+
+def cmd_show(args: argparse.Namespace) -> None:
+    t = T.load_task(args.id)
+    print(f"{t.goal}\n")
+    print(f"Status: {t.status}{' (' + t.stop_reason + ')' if t.stop_reason else ''}")
+    print(f"Scope: {t.scope.describe()}")
+    print(f"Rounds {t.rounds}, requests {t.requests}, {t.active_seconds / 60:.0f} min of work, "
+          f"confidence {t.last_confidence:.0%}")
+    print(f"Files: {t.folder}\n")
+    print("Questions:")
+    for i in t.items:
+        print(f"  [{'x' if i.status == 'done' else '-' if i.status == 'dropped' else ' '}] {i.id}: {i.text}")
+    print(f"\nFindings ({len(t.findings)}):")
+    for f in t.findings[-args.last:]:
+        print(f"  {f.id} ({f.confidence}): {f.text}")
+    if t.assessments and t.assessments[-1].gaps:
+        print("\nGaps it still sees:")
+        for g in t.assessments[-1].gaps:
+            print(f"  - {g}")
+
+
+def cmd_report(args: argparse.Namespace) -> None:
+    t = T.load_task(args.id)
+    path = t.folder / "report.md"
+    if not path.exists():
+        print(f"No report yet ({t.status}). Use `persistentllm show {t.id}` to see progress.")
+        return
+    print(path.read_text(encoding="utf-8"))
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="persistentllm", description="Work on tasks until they're truly done.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -173,9 +272,38 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--model")
     p.set_defaults(fn=cmd_check)
 
+    p = sub.add_parser("run", help="Work on a task until it is truly done")
+    p.add_argument("goal", help="The task, in your own words. Scope words here count too.")
+    p.add_argument("--scope", help='How far to go, in plain words, e.g. "until you are very sure, max 5 hours"')
+    p.add_argument("--hours", type=float, help="Hard limit on working time")
+    p.add_argument("--max-requests", type=int, help="Hard limit on model requests")
+    p.add_argument("--until", help=f"Stop rule(s), comma separated: {', '.join(STOP_RULES)}")
+    p.add_argument("--confidence", type=float, help="Confidence target 0.5-0.99 for the confident rule")
+    p.add_argument("--depth", choices=["quick", "thorough", "exhaustive"])
+    p.add_argument("--model")
+    p.add_argument("--no-web", action="store_true", help="Don't offer OpenAI's built-in web search")
+    p.add_argument("--no-wait", action="store_true", help="On a usage limit, pause and exit instead of waiting")
+    p.set_defaults(fn=cmd_run)
+    p = sub.add_parser("resume", help="Continue a stopped or paused task")
+    p.add_argument("id")
+    p.add_argument("--hours", type=float, help="Give it this many more hours")
+    p.add_argument("--no-wait", action="store_true")
+    p.set_defaults(fn=cmd_resume)
+    sub.add_parser("tasks", help="List tasks").set_defaults(fn=cmd_tasks)
+    p = sub.add_parser("show", help="Show a task's progress")
+    p.add_argument("id")
+    p.add_argument("--last", type=int, default=30, help="How many recent findings to show")
+    p.set_defaults(fn=cmd_show)
+    p = sub.add_parser("report", help="Print a finished task's report")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_report)
+
     args = parser.parse_args(argv)
     try:
         args.fn(args)
+    except FileNotFoundError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
     except PersistentLLMError as exc:
         extra = hint(exc)
         print(f"\nError: {exc}", file=sys.stderr)

@@ -96,16 +96,23 @@ def iter_sse(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
 def collect(events: Iterator[dict[str, Any]], on_text: Callable[[str], Any] | None = None) -> Result:
     """Consume a Responses event stream. Raises unless it ends in `response.completed`."""
     chunks: list[str] = []
+    streamed_items: list[dict[str, Any]] = []
     for event in events:
         kind = event.get("type", "")
-        if kind == "response.output_text.delta":
+        if kind == "response.output_item.done":
+            item = event.get("item")
+            if isinstance(item, dict):
+                streamed_items.append(item)
+        elif kind == "response.output_text.delta":
             delta = event.get("delta", "")
             chunks.append(delta)
             if on_text:
                 on_text(delta)
         elif kind == "response.completed":
             response = event.get("response", {}) or {}
-            output = response.get("output", []) or []
+            # Some routes send the finished items only as stream events and leave
+            # `output` empty in response.completed, so fall back to what streamed.
+            output = response.get("output") or streamed_items
             text = "".join(chunks) or _text_from_output(output)
             return Result(text=text, output=output, usage=response.get("usage", {}) or {},
                           response_id=response.get("id", ""))
