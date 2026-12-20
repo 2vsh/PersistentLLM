@@ -32,8 +32,9 @@ class FakeClock:
 class ScriptedModel:
     """Plays a model: each round adds findings; confidence rises; report at the end."""
 
-    def __init__(self, rounds, clock=None, minutes_per_call=1.0):
+    def __init__(self, rounds, clock=None, minutes_per_call=1.0, reviews=()):
         self.rounds = list(rounds)
+        self.reviews = list(reviews)
         self.requests = []
         self.clock = clock
         self.minutes = minutes_per_call
@@ -44,6 +45,10 @@ class ScriptedModel:
             self.clock.t += self.minutes * 60
         if tools is None:  # report
             return Result(text="# Report\n## Answer\nDetailed answer [F1].")
+        if "skeptical reviewer" in (instructions or ""):
+            if self.reviews:
+                return self.reviews.pop(0)
+            return result(call("review_verdict", approve=True, reasons=["complete"]))
         step = self.rounds.pop(0) if self.rounds else result(call("finish_round", confidence=0.5, gaps=[],
                                                                 summary="idle", done=False))
         if isinstance(step, BaseException):
@@ -231,3 +236,86 @@ def test_interpret_survives_model_errors_and_bad_values():
 
     s = interpret("t", "", {}, silly, "m")
     assert s.confidence == 0.99 and s.max_hours == 0.05 and s.stop_rules == [CONFIDENT, DIMINISHING]
+
+
+# ------------------------------------------------------------------ step 3
+
+def test_open_questions_block_confident_stop():
+    model = ScriptedModel([
+        result(call("add_work_items", items=[{"text": "Unanswered"}]), finish(0.95, done=True)),
+        result(finish(0.95, done=True)),
+        result(call("close_work_item", id="Q1", status="done"), finish(0.95, done=True)),
+    ])
+    task = Engine(make_task(min_rounds=1), model, on_event=lambda _: None).run()
+    assert task.rounds == 3 and "confident" in task.stop_reason
+
+
+def test_review_rejection_adds_questions_and_keeps_working():
+    reject = result(call("add_work_items", items=[{"text": "Verify absorber retention"}]),
+                    call("review_verdict", approve=False, reasons=["absorber unverified"]))
+    model = ScriptedModel([
+        result(finish(0.95, done=True)),
+        result(call("record_finding", text="Absorber retained", item="Q1", confidence="high"),
+               call("close_work_item", id="Q1", status="done"), finish(0.96, done=True)),
+    ], reviews=[reject])
+    events = []
+    task = Engine(make_task(min_rounds=1), model, on_event=events.append).run()
+    assert task.status == T.FINISHED and task.rounds == 2 and task.reviews == 2
+    assert task.items[0].text == "Verify absorber retention"
+    assert any("not done yet" in e for e in events)
+
+
+def test_rejection_without_items_turns_reasons_into_questions():
+    reject = result(call("review_verdict", approve=False, reasons=["No forum reports found"]))
+    model = ScriptedModel([result(finish(0.95, done=True)),
+                           result(call("close_work_item", id="Q1", status="done"), finish(0.95, done=True))],
+                          reviews=[reject])
+    task = Engine(make_task(min_rounds=1), model, on_event=lambda _: None).run()
+    assert task.items[0].text == "No forum reports found" and task.items[0].why == "raised in review"
+
+
+def test_reviews_are_capped_by_depth():
+    reject = lambda: result(call("review_verdict", approve=False, reasons=["more"]))
+    rounds = [result(call("close_work_item", id=f"Q{i}", status="done"), finish(0.95, done=True))
+              for i in range(0, 10)]
+    model = ScriptedModel(rounds, reviews=[reject() for _ in range(10)])
+    task = Engine(make_task(min_rounds=1, depth="quick"), model, on_event=lambda _: None).run()
+    assert task.reviews == 1 and task.status == T.FINISHED
+
+
+def test_hard_limits_skip_review():
+    model = ScriptedModel([result(call("record_finding", text=f"f{i}", confidence="low"),
+                                  call("record_finding", text=f"g{i}", confidence="low"), finish(0.2))
+                           for i in range(50)])
+    task = Engine(make_task(stop_rules=[TIME], max_requests=5), model, on_event=lambda _: None).run()
+    assert task.reviews == 0 and "request budget" in task.stop_reason
+
+
+class FakeFetcher:
+    def __init__(self):
+        self.calls = []
+
+    def get(self, url, pages=None):
+        from persistentllm.fetch import FetchError, Page
+        self.calls.append(url)
+        if "bad" in url:
+            raise FetchError("The site answered 404.")
+        return Page(url=url, title="Install guide", kind="pdf", text="[page 42] heat exchanger mounts here")
+
+
+def test_fetch_tool_reads_and_registers_sources():
+    fake = FakeFetcher()
+    model = ScriptedModel([
+        result(call("fetch_page", url="https://example.com/guide.pdf", find="heat exchanger"),
+               call("fetch_page", url="https://example.com/bad")),
+        result(finish(0.99, done=True)), result(finish(0.99, done=True)),
+    ])
+    task = Engine(make_task(), model, on_event=lambda _: None, fetcher=fake).run()
+    outputs = [m["output"] for m in model.requests[1]["input"] if m.get("type") == "function_call_output"]
+    assert "heat exchanger mounts here" in outputs[0] and "Couldn't read" in outputs[1]
+    assert [(s.url, s.ok) for s in task.sources] == [("https://example.com/guide.pdf", True),
+                                                     ("https://example.com/bad", False)]
+    # later rounds are told what was already read
+    assert "Pages already read" in model.requests[2]["input"][0]["content"]
+    report = (task.folder / "report.md").read_bytes()
+    assert report.startswith(b"\xef\xbb\xbf") and b"1 sources read" in report

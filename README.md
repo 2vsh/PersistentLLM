@@ -7,8 +7,8 @@ A local assistant that keeps working on a task until it is truly done, paid for 
 | Step | What | State |
 |---|---|---|
 | 1 | Sign in with ChatGPT, stream replies, handle usage limits | done |
-| 2 | The "keep going" engine: task + scope, loop, checkpoints, resume after limits | **this version** |
-| 3 | Research tools (search, page reading, forums, sources) and a cited final report | planned |
+| 2 | The "keep going" engine: task + scope, loop, checkpoints, resume after limits | done |
+| 3 | Research depth: page/PDF/forum reader, skeptic review before stopping, source tracking | **this version** |
 | 4 | Simple local web page to start and watch tasks | optional |
 
 ## Install
@@ -54,7 +54,9 @@ persistentllm report ID      # print the final report
 
 Each task's files are in `<data folder>/tasks/<ID>/`: `task.json` (state), `log.jsonl` (what happened), `report.md`.
 
-Research tools (step 3) aren't in yet. For now the model relies on OpenAI's built-in web search when your plan allows it, and otherwise on what it knows, and it marks unverified claims as low confidence.
+**Research depth.** The model searches with OpenAI's built-in web search, then reads the pages that matter in full with its own reader: HTML pages, PDFs (it can jump to pages, for example install instructions), and whole Reddit threads with every comment. It only reads public sites, never local or private network addresses. Every page it reads is logged in the task's sources, and the report marks which sources were read in full.
+
+**No early exits.** When the task looks finished, a separate skeptical review checks the findings for anything unverified, missing or vague. Each gap becomes a new question, and work continues. A task can't stop on confidence while questions are still open. The number of reviews depends on depth: 1 for quick, 3 for thorough, 6 for exhaustive. Hard time and request limits always apply.
 
 ## How the ChatGPT connection works
 

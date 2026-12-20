@@ -56,6 +56,17 @@ class Assessment:
 
 
 @dataclass
+class Source:
+    url: str
+    title: str = ""
+    kind: str = ""              # html | pdf | reddit | text | search
+    fetched_at: float = 0.0
+    chars: int = 0
+    ok: bool = True
+    error: str = ""
+
+
+@dataclass
 class Task:
     id: str
     goal: str
@@ -75,6 +86,8 @@ class Task:
     resume_after: float = 0.0
     limit_waits: int = 0
     web_search: bool = True
+    sources: list[Source] = field(default_factory=list)
+    reviews: int = 0            # skeptic reviews run before stopping
 
     # ---------------------------------------------------------------- helpers
 
@@ -94,6 +107,14 @@ class Task:
     def next_finding_id(self) -> str:
         return f"F{len(self.findings) + 1}"
 
+    def add_source(self, source: Source) -> None:
+        for i, existing in enumerate(self.sources):
+            if existing.url == source.url:
+                if source.ok or not existing.ok:
+                    self.sources[i] = source
+                return
+        self.sources.append(source)
+
     @property
     def last_confidence(self) -> float:
         return self.assessments[-1].confidence if self.assessments else 0.0
@@ -112,6 +133,7 @@ class Task:
         data["items"] = [WorkItem(**i) for i in data.get("items", [])]
         data["findings"] = [Finding(**f) for f in data.get("findings", [])]
         data["assessments"] = [Assessment(**a) for a in data.get("assessments", [])]
+        data["sources"] = [Source(**x) for x in data.get("sources", [])]
         known = cls.__dataclass_fields__
         return cls(**{k: v for k, v in data.items() if k in known})
 
