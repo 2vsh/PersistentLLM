@@ -191,6 +191,16 @@ class _CallbackHandler(http.server.BaseHTTPRequestHandler):
 
 
 class _CallbackServer(http.server.HTTPServer):
+    # Never share the port with another sign-in still waiting (on Windows,
+    # SO_REUSEADDR lets two processes bind 1455 and the wrong one gets the code).
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        import socket
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
     def __init__(self, port: int):
         super().__init__(("127.0.0.1", port), _CallbackHandler)
         self.result: dict[str, str] | None = None
@@ -244,12 +254,14 @@ def login(*, open_browser: Callable[[str], Any] = webbrowser.open, timeout: floa
         code_challenge=challenge, id_token_hint=(previous.id_token or None) if previous else None,
     )
     try:
+        print_fn(f"Waiting for sign-in on {redirect_uri}")
         print_fn("Opening your browser to sign in with ChatGPT.")
         print_fn(f"If it doesn't open, visit this address:\n  {url}")
         open_browser(url)
         if not server.done.wait(timeout):
             raise PersistentLLMError("Sign-in timed out. Run `persistentllm login` to try again.")
         result = server.result or {}
+        print_fn("Authorization received. Finishing sign-in...")
     finally:
         server.shutdown()
         server.server_close()
