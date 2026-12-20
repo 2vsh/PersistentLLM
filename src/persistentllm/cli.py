@@ -251,7 +251,7 @@ def cmd_report(args: argparse.Namespace) -> None:
     if not path.exists():
         print(f"No report yet ({t.status}). Use `persistentllm show {t.id}` to see progress.")
         return
-    print(path.read_text(encoding="utf-8"))
+    print(path.read_text(encoding="utf-8-sig"))
 
 
 def main(argv: list[str] | None = None) -> None:
