@@ -47,8 +47,15 @@ def test_authorize_url_reauth_omits_name_hint():
     assert q["id_token_hint"] == "tok"
 
 
-def test_host_id_is_stable():
-    assert storage.host_id() == storage.host_id()
+def test_host_id_is_stable_uuid_urn():
+    value = storage.host_id()
+    assert value == storage.host_id()
+    assert value.startswith("urn:uuid:") and len(value) == len("urn:uuid:") + 36
+
+
+def test_host_id_replaces_old_format():
+    storage.write_private_json(storage.app_dir() / "host.json", {"ext_agent_host_id": "persistentllm-abc"})
+    assert storage.host_id().startswith("urn:uuid:")
 
 
 def test_credentials_roundtrip_keeps_newest_refresh_token():

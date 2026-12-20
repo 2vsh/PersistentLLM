@@ -62,12 +62,25 @@ def write_private_json(path: Path, data: dict[str, Any]) -> None:
 def host_id() -> str:
     """A stable, opaque id for this computer, created once and reused.
 
-    OpenAI asks for a stable `ext_agent_host_id` per host. It is not a secret.
+    OpenAI asks for a stable `ext_agent_host_id` per host, formatted as a
+    UUID URN (`urn:uuid:...`); other formats are rejected at sign-in. It is
+    not a secret.
     """
     path = app_dir() / "host.json"
-    data = read_json(path)
-    if data and data.get("ext_agent_host_id"):
-        return data["ext_agent_host_id"]
-    value = f"persistentllm-{uuid.uuid4()}"
+    data = read_json(path) or {}
+    value = data.get("ext_agent_host_id", "")
+    if _is_uuid_urn(value):
+        return value
+    value = uuid.uuid4().urn  # "urn:uuid:<uuid4>"
     write_private_json(path, {"ext_agent_host_id": value})
     return value
+
+
+def _is_uuid_urn(value: str) -> bool:
+    if not value.startswith("urn:uuid:"):
+        return False
+    try:
+        uuid.UUID(value[len("urn:uuid:"):])
+    except ValueError:
+        return False
+    return True
