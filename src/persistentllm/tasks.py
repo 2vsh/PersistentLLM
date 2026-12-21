@@ -85,6 +85,7 @@ class Source:
     ok: bool = True
     error: str = ""
     via: str = ""               # fast | browser | user (how the page was read)
+    helper: str = ""            # set when a helper model read it instead of the main model
 
 
 @dataclass
@@ -130,10 +131,13 @@ class Task:
     tokens_out: int = 0
     tokens_reasoning: int = 0
     token_requests: int = 0     # requests that reported their tokens
+    helper_model: str = ""      # reads long pages for the main model; empty = off
+    helper_requests: int = 0    # part of `requests`
+    helper_tokens: int = 0      # part of the totals above
 
     # ---------------------------------------------------------------- helpers
 
-    def add_usage(self, usage: Any) -> dict[str, int]:
+    def add_usage(self, usage: Any, helper: bool = False) -> dict[str, int]:
         """Add one response's token counts. Returns them, or {} if the response had none."""
         def count(data: Any, key: str) -> int:
             value = data.get(key) if isinstance(data, dict) else None
@@ -152,6 +156,8 @@ class Task:
         self.tokens_out += used["output"]
         self.tokens_reasoning += used["reasoning"]
         self.token_requests += 1
+        if helper:
+            self.helper_tokens += used["input"] + used["output"]
         return used
 
     def tokens_text(self) -> str:
@@ -161,6 +167,8 @@ class Task:
         text = (f"{self.tokens_in + self.tokens_out:,} ({self.tokens_in:,} in, "
                 f"{self.tokens_cached:,} of them cached; {self.tokens_out:,} out, "
                 f"{self.tokens_reasoning:,} of them reasoning)")
+        if self.helper_tokens:
+            text += f"; {self.helper_tokens:,} of the total by the helper"
         if self.token_requests < self.requests:
             text += f", from {self.token_requests} of {self.requests} requests"
         return text
@@ -185,6 +193,7 @@ class Task:
         for i, existing in enumerate(self.sources):
             if existing.url == source.url:
                 if source.ok or not existing.ok:
+                    source.helper = source.helper or existing.helper
                     self.sources[i] = source
                 return
         self.sources.append(source)

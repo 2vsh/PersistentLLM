@@ -217,6 +217,11 @@ def _finish(task: T.Task) -> None:
         print(f"Send them any time with `persistentllm listen {task.id}`, then resume the task.")
 
 
+def _helper_choice(value: str | None) -> str:
+    value = (value or "").strip()
+    return "" if value.lower() == "off" else value
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     overrides = {"max_hours": args.hours, "max_requests": args.max_requests,
                  "confidence": args.confidence, "depth": args.depth,
@@ -225,7 +230,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         model = _pick_model(client, args.model)
         print("Reading your scope...", flush=True)
         scope = interpret(args.goal, args.scope or "", overrides, client.respond, model)
-        task = start_task(args.goal, scope, model, web_search=not args.no_web)
+        task = start_task(args.goal, scope, model, web_search=not args.no_web,
+                          helper_model=_helper_choice(args.helper_model))
         print(f"Task id: {task.id}")
         print(f"Files: {task.folder}")
         inbox_server = _start_inbox(task)
@@ -269,6 +275,9 @@ def cmd_resume(args: argparse.Namespace) -> None:
     if args.hours:
         task.scope.max_hours = task.active_seconds / 3600 + args.hours
         task.save()
+    if args.helper_model is not None:
+        task.helper_model = _helper_choice(args.helper_model)
+        task.save()
     with PlanClient() as client:
         inbox_server = _start_inbox(task)
         try:
@@ -300,6 +309,8 @@ def cmd_show(args: argparse.Namespace) -> None:
     print(f"Rounds {t.rounds}, requests {t.requests}, {t.active_seconds / 60:.0f} min of work, "
           f"confidence {t.last_confidence:.0%}")
     print(f"Tokens: {t.tokens_text()}")
+    if t.helper_model or t.helper_requests:
+        print(f"Helper model: {t.helper_model or 'off'}, {t.helper_requests} of the requests")
     print(f"Files: {t.folder}\n")
     print("Questions:")
     for i in t.items:
@@ -443,12 +454,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--confidence", type=float, help="Confidence target 0.5-0.99 for the confident rule")
     p.add_argument("--depth", choices=["quick", "thorough", "exhaustive"])
     p.add_argument("--model")
+    p.add_argument("--helper-model", metavar="SLUG",
+                   help="Let a second, cheaper model read long pages (off by default)")
     p.add_argument("--no-web", action="store_true", help="Don't offer OpenAI's built-in web search")
     p.add_argument("--no-wait", action="store_true", help="On a usage limit, pause and exit instead of waiting")
     p.set_defaults(fn=cmd_run)
     p = sub.add_parser("resume", help="Continue a stopped or paused task")
     p.add_argument("id")
     p.add_argument("--hours", type=float, help="Give it this many more hours")
+    p.add_argument("--helper-model", metavar="SLUG", help="Change the page-reading helper (or: off)")
     p.add_argument("--no-wait", action="store_true")
     p.set_defaults(fn=cmd_resume)
     sub.add_parser("tasks", help="List tasks").set_defaults(fn=cmd_tasks)

@@ -19,11 +19,12 @@ import time
 from contextlib import nullcontext
 from typing import Any, Callable
 
+from . import helper as H
 from . import tasks as T
 from .fetch import BlockedError, FetchError, Fetcher, Page, render
 from .matching import urls_match
-from .errors import (IncompleteResponse, PersistentLLMError, TemporarilyUnavailable, UnsupportedRequest,
-                     UsageLimitReached)
+from .errors import (IncompleteResponse, NotSignedIn, PersistentLLMError, SignInRequired,
+                     TemporarilyUnavailable, UnsupportedRequest, UsageLimitReached)
 from .scope import CONFIDENT, DIMINISHING, TIME
 
 MAX_CALLS_PER_ROUND = 16
@@ -152,6 +153,18 @@ TOOLS = [
 ]
 
 
+def _with_full(tool: dict[str, Any]) -> dict[str, Any]:
+    """fetch_page as offered when a helper model reads long pages."""
+    params = tool["parameters"]
+    return {**tool, "description": tool["description"] + (
+                " A helper model reads long pages for you and returns facts with exact quotes, so say in "
+                "why what to look for. Use find or full=true to check the original text."),
+            "parameters": {**params, "properties": {**params["properties"], "full": {
+                "type": "boolean", "description": "True to read the page text yourself, without the helper."}}}}
+
+
+HELPER_TOOLS = [_with_full(t) if t["name"] == "fetch_page" else t for t in TOOLS]
+
 REVIEW_TOOLS = [
     _function("review_verdict", "Give your verdict on whether the task can stop.", {
         "approve": {"type": "boolean"},
@@ -181,6 +194,7 @@ class Engine:
         self._hard_stop = False
         self._review_ok = False
         self._verdict: dict[str, Any] | None = None
+        self._helper_off = False   # the helper model was refused, so don't try it again this run
 
     # ================================================================ inbox
 
@@ -408,18 +422,19 @@ class Engine:
         task.log("round_end", round=number, gain=self._round_gain, confidence=a.confidence, done=a.done)
         self.on_event(f"  confidence {a.confidence:.0%}, {self._round_gain} new; {a.summary[:200]}")
 
-    def _ask(self, **request: Any) -> Any:
+    def _ask(self, helper: bool = False, **request: Any) -> Any:
         """Send one request and save how many tokens it used."""
         result = self.respond(**request)
-        used = self.task.add_usage(result.usage)
+        used = self.task.add_usage(result.usage, helper=helper)
         if used:
-            self.task.log("tokens", **used)
+            self.task.log("tokens", model=request.get("model"), helper=helper, **used)
             self.task.save()
         return result
 
     def _call(self, convo: list[dict[str, Any]]) -> Any:
         task = self.task
-        tools = list(TOOLS) + ([{"type": "web_search"}] if task.web_search else [])
+        own_tools = HELPER_TOOLS if self._helper_on() else TOOLS
+        tools = list(own_tools) + ([{"type": "web_search"}] if task.web_search else [])
         task.requests += 1
         try:
             return self._ask(model=task.model, instructions=WORKER_INSTRUCTIONS, input=convo, tools=tools)
@@ -430,7 +445,7 @@ class Engine:
                 self.on_event("  (built-in web search isn't allowed here; continuing without it)")
                 task.requests += 1
                 return self._ask(model=task.model, instructions=WORKER_INSTRUCTIONS, input=convo,
-                                 tools=list(TOOLS))
+                                 tools=list(own_tools))
             raise
 
     def round_brief(self, number: int) -> str:
@@ -604,7 +619,57 @@ class Engine:
                                      fetched_at=self.clock(), chars=len(page.text), via=via))
             task.save()
         task.log("fetch", url=page.url, kind=page.kind, chars=len(page.text), via=via)
+        return self._present(page, args, why)
+
+    # ---------------------------------------------------------------- helper model
+
+    def _helper_on(self) -> bool:
+        return bool(self.task.helper_model) and not self._helper_off
+
+    def _present(self, page: Page, args: dict[str, Any], why: str) -> str:
+        """The page as the main model sees it: the helper's facts for a long page, else its text."""
+        wants_text = bool(args.get("full") or args.get("find") or args.get("start"))
+        if self._helper_on() and not wants_text and len(page.text) >= H.MIN_PAGE_CHARS:
+            text = self._helper_read(page, why)
+            if text:
+                return text
         return render(page, find=args.get("find"), start=args.get("start") or 0)
+
+    def _helper_read(self, page: Page, why: str) -> str:
+        """Facts from the helper model, or "" if the main model should read the page itself."""
+        task = self.task
+        needed = len(H.split_parts(page.text)[0])
+        if task.requests + needed >= task.scope.max_requests:
+            return ""   # keep the last requests for the main model
+
+        def ask(**request: Any) -> Any:
+            task.requests += 1
+            task.helper_requests += 1
+            return self._ask(helper=True, model=task.helper_model, **request)
+
+        try:
+            reading = H.read_page(ask, page, task.goal, why, [i.text for i in task.open_items()[:15]])
+        except (UsageLimitReached, TemporarilyUnavailable, SignInRequired, NotSignedIn):
+            raise   # the main model would fail too; the engine waits and repeats the round
+        except (H.HelperFailed, IncompleteResponse) as exc:
+            task.log("helper_failed", url=page.url, error=str(exc))
+            return ""
+        except PersistentLLMError as exc:
+            self._helper_off = True
+            task.log("helper_off", model=task.helper_model, error=str(exc))
+            self.on_event(f"  (helper model {task.helper_model} was refused: {exc} "
+                          "The main model will read pages itself.)")
+            return ""
+        partly = ("" if reading.chars_read >= len(page.text) else
+                  f", first {reading.chars_read:,} of {len(page.text):,} characters")
+        for source in task.sources:
+            if source.url == page.url:
+                source.helper = f"facts picked out by helper model {task.helper_model}{partly}"
+        task.save()
+        task.log("helper_read", url=page.url, requests=needed, facts=len(reading.facts),
+                 dropped=reading.dropped, chars=reading.chars_read,
+                 result=[{"fact": f, "quote": q} for f, q in reading.facts])
+        return H.render_reading(page, reading)
 
     def _default_why(self) -> str:
         open_items = self.task.open_items()
@@ -653,7 +718,7 @@ class Engine:
         task.save()
         task.log("fetch", url=page.url, kind="html", chars=len(page.text), via="user",
                  from_waiting=entry.url)
-        return render(page, find=args.get("find"), start=args.get("start") or 0)
+        return self._present(page, args, entry.why)
 
     # ================================================================ review
 
@@ -700,7 +765,8 @@ class Engine:
         task = self.task
         items = "\n".join(f"- {i.id} [{i.status}]: {i.text}" for i in task.items)
         last = task.assessments[-1] if task.assessments else None
-        read = "\n".join(f"- {x.url} ({x.kind}, read with {T.via_label(x.via)})"
+        read = "\n".join(f"- {x.url} ({x.kind}, read with {T.via_label(x.via)}"
+                         f"{'; ' + x.helper if x.helper else ''})"
                          for x in task.sources if x.ok) or "(none)"
         unread: list[str] = []
         for w in task.ordered_waiting():
@@ -742,7 +808,8 @@ class Engine:
         lines: list[str] = []
         if read:
             lines.append("## How sources were read")
-            lines.extend(f"- {x.url} — read in full ({T.via_label(x.via)})" for x in read)
+            lines.extend(f"- {x.url} — {x.helper or 'read in full'} "
+                         f"({T.via_label(x.via)})" for x in read)
         if unread:
             if lines:
                 lines.append("")
@@ -777,8 +844,10 @@ class Engine:
         task.log("report_written", chars=len(result.text))
 
 
-def start_task(goal: str, scope: Any, model: str, web_search: bool = True) -> T.Task:
-    task = T.Task(id=T.new_task_id(goal), goal=goal, scope=scope, model=model, web_search=web_search)
+def start_task(goal: str, scope: Any, model: str, web_search: bool = True,
+               helper_model: str = "") -> T.Task:
+    task = T.Task(id=T.new_task_id(goal), goal=goal, scope=scope, model=model, web_search=web_search,
+                  helper_model=helper_model)
     task.save()
     task.log("created", goal=goal, scope=scope.to_dict())
     return task
