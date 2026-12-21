@@ -1,0 +1,168 @@
+// PersistentLLM page sender.
+// On the keyboard shortcut: read the app's needs-you list, ignore every tab whose URL isn't
+// on that list, send the page's title, URL and visible text to the app on 127.0.0.1, then
+// open the next waiting page in a new tab.
+
+const DEFAULT_PORT = 8765;
+const MAX_TEXT = 2000000; // the app rejects larger pages
+
+const TRACKING_EXACT = new Set([
+  "fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid", "igshid", "igsh",
+  "yclid", "srsltid", "twclid", "ttclid", "_hsenc", "_hsmi", "mkt_tok", "vero_id",
+  "wickedid", "oly_enc_id", "oly_anon_id", "rb_clickid", "s_cid", "ref_src", "ref_url",
+  "spm", "scm"
+]);
+const TRACKING_PREFIXES = ["utm_", "pk_", "mtm_", "hsa_", "mc_", "ga_"];
+
+function isTracking(name) {
+  const low = name.toLowerCase();
+  return TRACKING_EXACT.has(low) || TRACKING_PREFIXES.some((p) => low.startsWith(p));
+}
+
+// Same rules as persistentllm/matching.py: ignore scheme, www., trailing slash, fragment,
+// tracking parameters and query order.
+function urlParts(raw) {
+  let u;
+  try {
+    u = new URL(raw);
+  } catch (e) {
+    return null;
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+  let host = u.hostname.toLowerCase().replace(/\.$/, "").replace(/^www\./, "");
+  if (u.port && u.port !== "80" && u.port !== "443") host += ":" + u.port;
+  let path = u.pathname || "";
+  if (path.length > 1) path = path.replace(/\/+$/, "");
+  if (path === "/") path = "";
+  const pairs = [];
+  for (const [k, v] of u.searchParams.entries()) {
+    if (!isTracking(k)) pairs.push([k, v]);
+  }
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  const query = pairs.map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&");
+  return { host, path, query };
+}
+
+function canonicalUrl(raw) {
+  const p = urlParts(raw);
+  return p ? p.host + p.path + (p.query ? "?" + p.query : "") : String(raw || "").trim();
+}
+
+function looseMatch(a, b) {
+  const pa = urlParts(a);
+  const pb = urlParts(b);
+  if (!pa || !pb || pa.host !== pb.host || pa.query !== pb.query) return false;
+  if (pa.path === pb.path) return true;
+  const [s, l] = pa.path.length <= pb.path.length ? [pa.path, pb.path] : [pb.path, pa.path];
+  if (!s || !l.startsWith(s + "/")) return false;
+  const firstExtra = l.slice(s.length).replace(/^\/+/, "").split("/")[0].toLowerCase();
+  // /threads/x/page-2 is another page of the thread, not a redirect of /threads/x.
+  return !/^(page|p)?[-_]?\d+$|^page$/.test(firstExtra);
+}
+
+function findOnList(url, pages) {
+  const key = canonicalUrl(url);
+  const exact = pages.find((p) => canonicalUrl(p.url) === key);
+  if (exact) return exact;
+  const loose = pages.filter((p) => looseMatch(url, p.url));
+  return loose.length === 1 ? loose[0] : null;
+}
+
+async function settings() {
+  const data = await chrome.storage.local.get({ port: DEFAULT_PORT, token: "" });
+  return { port: Number(data.port) || DEFAULT_PORT, token: String(data.token || "") };
+}
+
+function showBadge(text, color) {
+  chrome.action.setBadgeBackgroundColor({ color });
+  chrome.action.setBadgeText({ text });
+  setTimeout(() => chrome.action.setBadgeText({ text: "" }), 4000);
+}
+
+async function captureActiveTab() {
+  const { port, token } = await settings();
+  if (!token) {
+    showBadge("pair", "#b00020");
+    return;
+  }
+  let pages;
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/needs`, {
+      headers: { "X-PersistentLLM-Token": token }
+    });
+    if (r.status === 401 || r.status === 403) {
+      showBadge("pair", "#b00020");
+      return;
+    }
+    if (!r.ok) {
+      showBadge("!", "#b00020");
+      return;
+    }
+    pages = (await r.json()).pages || [];
+  } catch (e) {
+    showBadge("off", "#666666");
+    return;
+  }
+  if (!pages.length) return; // nothing waiting: ignore
+
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (!tab || tab.id == null) return;
+  let tabUrl = tab.url || "";
+  if (!tabUrl) {
+    try {
+      const res = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => location.href
+      });
+      tabUrl = (res && res[0] && res[0].result) || "";
+    } catch (e) {
+      return;
+    }
+  }
+  if (!findOnList(tabUrl, pages)) return; // ignore every tab that isn't on the list
+
+  let page;
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => ({
+        title: document.title || "",
+        url: location.href,
+        text: document.body ? (document.body.innerText || "") : ""
+      })
+    });
+    page = res && res[0] && res[0].result;
+  } catch (e) {
+    showBadge("!", "#b00020");
+    return;
+  }
+  if (!page || !page.text) {
+    showBadge("empty", "#b00020");
+    return;
+  }
+  const text = page.text.length > MAX_TEXT ? page.text.slice(0, MAX_TEXT) : page.text;
+  let body;
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/capture`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-PersistentLLM-Token": token },
+      body: JSON.stringify({ url: page.url, title: page.title, text })
+    });
+    body = await r.json().catch(() => ({}));
+    if (!r.ok || !body.ok) {
+      showBadge("!", "#b00020");
+      return;
+    }
+  } catch (e) {
+    showBadge("off", "#666666");
+    return;
+  }
+  showBadge("OK", "#1a7f37");
+  if (body.next) await chrome.tabs.create({ url: body.next, active: true });
+}
+
+chrome.commands.onCommand.addListener((command) => {
+  if (command === "capture-page") captureActiveTab();
+});
+
+chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());

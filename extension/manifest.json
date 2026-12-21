@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "PersistentLLM Page Sender",
+  "version": "1.0.0",
+  "description": "Sends pages on PersistentLLM's needs-you list to the app on this computer. Other pages are ignored.",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "action": {
+    "default_title": "PersistentLLM: open options"
+  },
+  "commands": {
+    "capture-page": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+Y",
+        "mac": "Command+Shift+Y"
+      },
+      "description": "Send this page to PersistentLLM and open the next waiting page"
+    }
+  }
+}

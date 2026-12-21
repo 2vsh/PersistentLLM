@@ -21,6 +21,7 @@ cd PersistentLLM
 python3 -m venv .venv          # Windows: py -m venv .venv
 source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -e .
+pip install -e ".[browser]"    # optional: visible-Chrome fallback for sites that block the reader
 ```
 
 ## Try it
@@ -50,11 +51,17 @@ persistentllm tasks          # list tasks
 persistentllm show ID        # plan, findings, remaining gaps (an ID prefix works)
 persistentllm resume ID      # continue; --hours 2 gives it 2 more hours
 persistentllm report ID      # print the final report
+persistentllm needs ID       # pages waiting for you to open in Chrome (--skip N skips one)
+persistentllm pair           # show the Chrome extension pairing token and port
 ```
 
-Each task's files are in `<data folder>/tasks/<ID>/`: `task.json` (state), `log.jsonl` (what happened), `report.md`.
+Each task's files are in `<data folder>/tasks/<ID>/`: `task.json` (state), `log.jsonl` (what happened), `report.md`, and `pages/` (pages you opened for it).
 
-**Research depth.** The model searches with OpenAI's built-in web search, then reads the pages that matter in full with its own reader: HTML pages, PDFs (it can jump to pages, for example install instructions), and whole Reddit threads with every comment. It only reads public sites, never local or private network addresses. Every page it reads is logged in the task's sources, and the report marks which sources were read in full.
+**Research depth.** The model searches with OpenAI's built-in web search, then reads the pages that matter in full with its own reader: HTML pages, PDFs (it can jump to pages, for example install instructions), and whole Reddit threads with every comment. It only reads public sites, never local or private network addresses. Every page it reads is logged in the task's sources, and the report marks which sources were read in full and how each was read (fast reader, browser, or opened by you).
+
+**Blocked sites and "needs you".** Some sites refuse the fast reader (403) or show a bot check. If the optional browser extra is installed, the page is retried in visible Chrome (Playwright, `channel="chrome"`) with its own saved profile inside PersistentLLM's data folder. The browser is read-only (GET/HEAD only, scrolling and "read more" clicks), waits up to 20 seconds for a check to clear, and checks every request against the public-address rule. If the page still can't be read, it goes on the task's "needs you" list (up to 10 waiting pages, most useful first), research keeps going, and the terminal says when a page was added. Pages that never arrive are marked as not read in the report.
+
+**Chrome extension (pages you open).** In the `extension/` folder is a Manifest V3 extension for your everyday Chrome. Run `persistentllm pair` and paste the port and pairing token into the extension's options. While a task is running, open a waiting page, pass any check yourself, and press **Ctrl+Shift+Y** (Mac: **Command+Shift+Y**): the page's title, URL and visible text are sent to the app on `127.0.0.1` and the next waiting page opens in a new tab. Tabs that aren't on the list are ignored. The next research round is told which pages arrived and reads them with `fetch_page` (`find` and `start` work). Pairing details: [extension/README.md](extension/README.md).
 
 **No early exits.** When the task looks finished, a separate skeptical review checks the findings for anything unverified, missing or vague. Each gap becomes a new question, and work continues. A task can't stop on confidence while questions are still open. The number of reviews depends on depth: 1 for quick, 3 for thorough, 6 for exhaustive. Hard time and request limits always apply.
 
@@ -82,3 +89,5 @@ Set `PERSISTENTLLM_HOME` to use another folder. Tokens are never logged or put i
 pip install -e ".[dev]"
 pytest
 ```
+
+The browser fallback is optional: `pip install -e ".[dev,browser]"` installs Playwright; it uses the Chrome already installed on your computer (`channel="chrome"`). Without it, blocked pages still go on the needs-you list and everything else works as before.

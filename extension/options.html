@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>PersistentLLM Page Sender options</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 24px auto; padding: 0 16px; line-height: 1.45; }
+    label { display: block; margin: 12px 0; }
+    input { padding: 6px 8px; font-size: 14px; }
+    #token { width: 420px; max-width: 100%; }
+    #status { min-height: 1.4em; font-weight: 600; }
+    li { margin: 6px 0; }
+    code, kbd { background: #eee; padding: 1px 5px; border-radius: 3px; }
+  </style>
+</head>
+<body>
+  <h1>PersistentLLM Page Sender</h1>
+  <p>Run <code>persistentllm pair</code> in the PersistentLLM folder and paste the port and pairing
+     token here. While a task is running, open a page from the task's "needs you" list in this
+     Chrome, pass any check yourself, then press <kbd>Ctrl+Shift+Y</kbd> (<kbd>Command+Shift+Y</kbd>
+     on Mac). The page's title, URL and visible text are sent to PersistentLLM on this computer and
+     the next waiting page opens in a new tab. Tabs that are not on the list are ignored.</p>
+  <label>Port <input id="port" type="number" min="1024" max="65535" value="8765"></label>
+  <label>Pairing token <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+  <div><button id="save">Save</button> <button id="check">Check connection</button></div>
+  <p id="status"></p>
+  <h2>Waiting pages</h2>
+  <ul id="pages"></ul>
+  <script src="options.js"></script>
+</body>
+</html>
