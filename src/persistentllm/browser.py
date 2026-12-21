@@ -13,7 +13,6 @@ title, visible text and challenge elements; their text is never returned as page
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 import urllib.parse
@@ -44,9 +43,10 @@ class BrowserError(FetchError):
 READ_JS = r"""/*pllm:read*/ () => {
   const body = document.body;
   const text = body ? (body.innerText || '') : '';
-  const challenge = !!document.querySelector(
+  const el = document.querySelector(
     '#challenge-running, #challenge-form, #challenge-stage, #cf-challenge-running, ' +
     '#cf-please-wait, #cf-wrapper');
+  const challenge = !!(el && el.getClientRects().length > 0);
   return {title: document.title || '', text: text, ready: document.readyState || '',
           challenge: challenge};
 }"""
@@ -192,10 +192,11 @@ class BrowserReader:
             host = (urllib.parse.urlparse(req_url).hostname or "").lower()
             allowed = state["hosts"].get(host)
             if allowed is None:
+                probe = f"https://[{host}]/" if ":" in host else f"https://{host}/"
                 try:
-                    check_public_url(f"https://{host}/", self.resolve)
+                    check_public_url(probe, self.resolve)
                     allowed = True
-                except FetchError:
+                except (FetchError, ValueError):
                     allowed = False
                 state["hosts"][host] = allowed
             if not allowed:
@@ -341,7 +342,7 @@ class BrowserReader:
                 title = str(info.get("title") or "").strip()
                 text = str(info.get("text") or "").strip()
                 ready = str(info.get("ready") or "")
-                if not reason and ready == "complete" and (title or text):
+                if not reason and ready == "complete" and text:
                     return final_url, status, info
                 if not reason and self.clock() >= deadline and (title or text):
                     return final_url, status, info

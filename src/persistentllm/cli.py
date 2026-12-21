@@ -13,6 +13,8 @@
   persistentllm show ID          Show a task's progress, plan and findings
   persistentllm resume ID        Continue a stopped or paused task
   persistentllm report ID        Print a finished task's report
+  persistentllm needs ID         Pages waiting for you to open in Chrome (--skip N to skip one)
+  persistentllm pair             Show the Chrome extension pairing token and port
 """
 
 from __future__ import annotations
@@ -21,10 +23,11 @@ import argparse
 import sys
 import time
 
-from . import auth, storage
+from . import auth, inbox, storage
 from . import tasks as T
 from .client import PlanClient
 from .engine import Engine, start_task
+from .matching import urls_match
 from .scope import STOP_RULES, interpret
 from .errors import PersistentLLMError, UsageLimitReached, hint
 
@@ -165,9 +168,38 @@ def cmd_check(args: argparse.Namespace) -> None:
     print("All checks passed." if ok else "Some checks failed (see above).")
 
 
-def _engine(task: T.Task, client: PlanClient, args: argparse.Namespace) -> Engine:
+def _engine(task: T.Task, client: PlanClient, args: argparse.Namespace,
+            inbox_server: inbox.InboxServer | None = None) -> Engine:
     return Engine(task, client.respond, on_event=lambda m: print(m, flush=True),
-                  wait_on_limit=not getattr(args, "no_wait", False))
+                  wait_on_limit=not getattr(args, "no_wait", False), inbox=inbox_server)
+
+
+def _start_inbox(task: T.Task) -> inbox.InboxServer | None:
+    """Listen on 127.0.0.1 for pages sent by the Chrome extension while this task runs."""
+    try:
+        config = inbox.load_config()
+    except Exception as exc:  # noqa: BLE001 - the task still works without the inbox
+        print(f"Warning: couldn't set up the extension inbox: {exc}", flush=True)
+        return None
+    base = config["port"]
+    for offset in range(6):
+        port = base + offset
+        if port > 65535:
+            break
+        try:
+            server = inbox.InboxServer(tasks=[task], token=config["token"], port=port).start()
+        except OSError:
+            continue
+        if offset:
+            print(f"Extension inbox on 127.0.0.1:{server.port} (port {base} was busy; use this "
+                  "port in the extension options).", flush=True)
+        else:
+            print(f"Extension inbox: 127.0.0.1:{server.port} (pair the Chrome extension with "
+                  "`persistentllm pair`).", flush=True)
+        return server
+    print("Warning: couldn't start the extension inbox on 127.0.0.1; blocked pages still go on "
+          "the needs-you list.", flush=True)
+    return None
 
 
 def _finish(task: T.Task) -> None:
@@ -177,6 +209,9 @@ def _finish(task: T.Task) -> None:
         print(f"Read it with: persistentllm report {task.id}")
     elif task.status == T.WAITING:
         print(f"\nPaused. Resume with: persistentllm resume {task.id}")
+    waiting = task.waiting_pages(T.PAGE_WAITING)
+    if waiting:
+        print(f"Still waiting for you: {len(waiting)} page(s). See: persistentllm needs {task.id}")
 
 
 def cmd_run(args: argparse.Namespace) -> None:
@@ -190,11 +225,15 @@ def cmd_run(args: argparse.Namespace) -> None:
         task = start_task(args.goal, scope, model, web_search=not args.no_web)
         print(f"Task id: {task.id}")
         print(f"Files: {task.folder}")
+        inbox_server = _start_inbox(task)
         try:
-            task = _engine(task, client, args).run()
+            task = _engine(task, client, args, inbox_server).run()
         except KeyboardInterrupt:
             print(f"\nStopped. Everything so far is saved. Resume with: persistentllm resume {task.id}")
             return
+        finally:
+            if inbox_server is not None:
+                inbox_server.stop()
     _finish(task)
 
 
@@ -207,11 +246,15 @@ def cmd_resume(args: argparse.Namespace) -> None:
         task.scope.max_hours = task.active_seconds / 3600 + args.hours
         task.save()
     with PlanClient() as client:
+        inbox_server = _start_inbox(task)
         try:
-            task = _engine(task, client, args).run()
+            task = _engine(task, client, args, inbox_server).run()
         except KeyboardInterrupt:
             print(f"\nStopped. Resume with: persistentllm resume {task.id}")
             return
+        finally:
+            if inbox_server is not None:
+                inbox_server.stop()
     _finish(task)
 
 
@@ -252,6 +295,58 @@ def cmd_report(args: argparse.Namespace) -> None:
         print(f"No report yet ({t.status}). Use `persistentllm show {t.id}` to see progress.")
         return
     print(path.read_text(encoding="utf-8-sig"))
+
+
+def cmd_needs(args: argparse.Namespace) -> None:
+    t = T.load_task(args.id)
+    entries = t.ordered_waiting()
+    if args.skip is not None:
+        if not entries or not (1 <= args.skip <= len(entries)):
+            raise PersistentLLMError(f"No page #{args.skip} on the needs-you list "
+                                     f"(there are {len(entries)}).")
+        entry = entries[args.skip - 1]
+        if entry.status == T.PAGE_WAITING:
+            entry.status = T.PAGE_SKIPPED
+            t.save()
+            # Also kept in a side file so a task running in another terminal picks it up
+            # instead of overwriting it on its next save.
+            skipped = t.external_skips()
+            if not any(urls_match(entry.url, u) for u in skipped):
+                skipped.append(entry.url)
+                storage.write_private_json(t.folder / "skipped.json", {"urls": skipped})
+            t.log("needs_skipped", url=entry.url)
+            print(f"Skipped: {entry.url}")
+        else:
+            print(f"Page #{args.skip} is already {entry.status}: {entry.url}")
+        return
+    if not entries:
+        print("No pages need you for this task.")
+        return
+    labels = {T.PAGE_WAITING: "waiting for you", T.PAGE_SKIPPED: "skipped",
+              T.PAGE_ARRIVED: "arrived — ready to read in the next research round",
+              T.PAGE_READ: "read (opened by you)"}
+    print(f"Pages for {t.id} ({t.goal[:80]}):")
+    for i, entry in enumerate(entries, 1):
+        print(f"  {i}. [{labels.get(entry.status, entry.status)}] {entry.url}")
+        if entry.why:
+            print(f"       why: {entry.why}")
+        if entry.error and entry.status == T.PAGE_WAITING:
+            print(f"       blocked: {entry.error}")
+        if entry.final_url and entry.final_url != entry.url:
+            print(f"       opened at: {entry.final_url}")
+        if entry.title and entry.status in (T.PAGE_ARRIVED, T.PAGE_READ):
+            print(f"       title: {entry.title}")
+    if any(entry.status == T.PAGE_WAITING for entry in entries):
+        print(f"\nSkip a page you don't want: persistentllm needs {t.id} --skip N")
+
+
+def cmd_pair(_args: argparse.Namespace) -> None:
+    config = inbox.load_config()
+    print("Chrome extension pairing (load the `extension/` folder in the PersistentLLM repo):")
+    print(f"  Inbox address: http://127.0.0.1:{config['port']}")
+    print(f"  Pairing token: {config['token']}")
+    print("Paste both into the extension's options page (chrome://extensions > PersistentLLM >")
+    print("Details > Extension options). The inbox listens while `run` or `resume` is active.")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -297,6 +392,12 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("report", help="Print a finished task's report")
     p.add_argument("id")
     p.set_defaults(fn=cmd_report)
+    p = sub.add_parser("needs", help="Show pages waiting for you to open in Chrome")
+    p.add_argument("id")
+    p.add_argument("--skip", type=int, metavar="N", help="Skip page number N on the list")
+    p.set_defaults(fn=cmd_needs)
+    sub.add_parser("pair", help="Show the Chrome extension pairing token and port").set_defaults(
+        fn=cmd_pair)
 
     args = parser.parse_args(argv)
     try:

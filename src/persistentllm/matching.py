@@ -8,6 +8,7 @@ These helpers compare URLs after removing those small differences.
 
 from __future__ import annotations
 
+import re
 import urllib.parse
 
 TRACKING_EXACT = frozenset({
@@ -17,6 +18,7 @@ TRACKING_EXACT = frozenset({
     "spm", "scm",
 })
 TRACKING_PREFIXES = ("utm_", "pk_", "mtm_", "hsa_", "mc_", "ga_")
+_PAGINATION_SEGMENT = re.compile(r"^(page|p)?[-_]?\d+$|^page$")
 
 
 def is_tracking_param(name: str) -> bool:
@@ -61,19 +63,23 @@ def canonical_url(url: str) -> str:
 
 
 def loose_url_match(a: str, b: str) -> bool:
-    """Same site and same path, or one path is the other plus a further segment
-    (a redirect such as /threads/x -> /threads/x/post-1)."""
+    """Same site, same non-tracking query and same path, or one path is the other plus a
+    further segment (a redirect such as /threads/x -> /threads/x/post-1)."""
     pa, pb = _parts(a), _parts(b)
     if pa is None or pb is None:
         return False
-    ha, patha, _ = pa
-    hb, pathb, _ = pb
-    if ha != hb:
+    ha, patha, querya = pa
+    hb, pathb, queryb = pb
+    if ha != hb or querya != queryb:
         return False
     if patha == pathb:
         return True
     short, long_ = (patha, pathb) if len(patha) <= len(pathb) else (pathb, patha)
-    return bool(short) and long_.startswith(short + "/")
+    if not short or not long_.startswith(short + "/"):
+        return False
+    # /threads/x/page-2 is another page of the thread, not a redirect of /threads/x.
+    first_extra = long_[len(short):].lstrip("/").split("/", 1)[0].lower()
+    return not _PAGINATION_SEGMENT.match(first_extra)
 
 
 def urls_match(a: str, b: str) -> bool:

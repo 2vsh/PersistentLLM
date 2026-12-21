@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import nullcontext
 from typing import Any, Callable
 
 from . import tasks as T
-from .fetch import FetchError, Fetcher, render
+from .fetch import BlockedError, FetchError, Fetcher, Page, render
+from .matching import urls_match
 from .errors import (IncompleteResponse, PersistentLLMError, TemporarilyUnavailable, UnsupportedRequest,
                      UsageLimitReached)
 from .scope import CONFIDENT, DIMINISHING, TIME
@@ -54,7 +56,12 @@ How to work:
 - Read sources, don't just search them. Use web_search to find pages, then fetch_page to read
   the ones that matter in full: manufacturer product pages, installation instructions (PDFs),
   parts catalogs, and whole forum threads. Search snippets are leads, not evidence. Use
-  fetch_page's `find` to jump to the relevant part of a long page or PDF.
+  fetch_page's `find` to jump to the relevant part of a long page or PDF. Always pass `why`
+  to fetch_page: one short line on why this page matters for the task.
+- Some sites block the reader and need a person to open them. When fetch_page says a page is
+  waiting for the person, do not request it again; keep researching other sources. Pages the
+  person opened are listed in a later round and can be read with fetch_page like any other page
+  (`find` and `start` work).
 - Hunt for real-world reports. Search forums and communities directly (for example Reddit,
   enthusiast forums such as model-specific boards, YouTube build videos) with several phrasings,
   and look for people who combined the exact parts or did the exact thing in question.
@@ -99,7 +106,8 @@ Where sources disagree or claims are low confidence, and how much that matters.
 What is still unknown and how the person could find out.
 ## Sources
 Every source URL, with the finding ids that use it. Mark which ones were read in full
-(listed under "Sources read") and which came only from search results."""
+(listed under "Sources read"), how each was read (fast reader, browser, or opened by you),
+and which came only from search results. Also list any pages that were never read."""
 
 
 def _function(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -127,8 +135,10 @@ TOOLS = [
         "status": {"type": "string", "enum": ["done", "dropped"]},
         "why": {"type": "string", "description": "What answered it, or why it was dropped."},
     }, ["id", "status"]),
-    _function("fetch_page", "Read a web page, PDF or forum thread as text. Long pages come in parts.", {
+    _function("fetch_page", "Read a web page, PDF or forum thread as text. Long pages come in parts. "
+                            "Include why: one short line on why this page matters.", {
         "url": {"type": "string"},
+        "why": {"type": "string", "description": "Why this page matters for the task (one short line)."},
         "find": {"type": "string", "description": "Optional words to jump to: returns only matching passages."},
         "start": {"type": "integer", "description": "Character offset to continue reading from."},
         "pages": {"type": "string", "description": "PDF pages to read, e.g. '40-45'."},
@@ -155,7 +165,8 @@ class Engine:
                  on_event: Callable[[str], Any] = print,
                  sleep: Callable[[float], Any] = time.sleep,
                  clock: Callable[[], float] = time.time,
-                 wait_on_limit: bool = True, fetcher: Any | None = None):
+                 wait_on_limit: bool = True, fetcher: Any | None = None,
+                 inbox: Any | None = None):
         self.task = task
         self.respond = respond
         self.on_event = on_event
@@ -165,9 +176,47 @@ class Engine:
         self._round_gain = 0
         self._round_finished: T.Assessment | None = None
         self._fetcher = fetcher
+        self.inbox = inbox
         self._hard_stop = False
         self._review_ok = False
         self._verdict: dict[str, Any] | None = None
+
+    # ================================================================ inbox
+
+    def _inbox_lock(self) -> Any:
+        lock = getattr(self.inbox, "lock", None)
+        return lock if lock is not None else nullcontext()
+
+    def _sync_external_skips(self) -> None:
+        """Pick up pages skipped with `persistentllm needs ID --skip N` while this task runs."""
+        task = self.task
+        urls = task.external_skips()
+        if not urls:
+            return
+        changed: list[str] = []
+        for entry in task.waiting:
+            if entry.status == T.PAGE_WAITING and any(urls_match(entry.url, u) for u in urls):
+                entry.status = T.PAGE_SKIPPED
+                changed.append(entry.url)
+        if changed:
+            task.save()
+            task.log("needs_skipped_applied", urls=changed)
+
+    def _drain_inbox(self) -> None:
+        """Move pages captured by the extension onto the task. Safe to call often."""
+        self._sync_external_skips()
+        if self.inbox is None:
+            return
+        task = self.task
+        try:
+            delivered = self.inbox.drain(task)
+        except Exception as exc:  # noqa: BLE001 - a bad arrival must not sink a research run
+            task.log("inbox_error", error=str(exc))
+            return
+        for entry in delivered or []:
+            url = entry.final_url or entry.url
+            self.on_event(f"Got a page from your browser: {entry.title or url}")
+            self.on_event(f"  It is ready to read in the next research round: {url}")
 
     # ================================================================ main loop
 
@@ -182,18 +231,31 @@ class Engine:
         self.on_event(f"Scope: {task.scope.describe()}")
         try:
             while True:
+                self._drain_inbox()
                 reason = self.stop_reason()
                 if reason and not self._hard_stop and task.reviews < self.max_reviews():
                     if not self._guarded(self.review):
+                        self._drain_inbox()
                         return task
                     if not self._review_ok:
                         continue
                 if reason:
                     break
                 if not self._guarded(self.run_round):
+                    self._drain_inbox()
                     return task  # paused on a limit, without waiting
+            self._drain_inbox()
             task.stop_reason = reason
             task.log("stop", reason=reason)
+            waiting_now = task.waiting_pages(T.PAGE_WAITING)
+            if waiting_now:
+                preview = "; ".join(w.url for w in waiting_now[:3])
+                more = f" (+{len(waiting_now) - 3} more)" if len(waiting_now) > 3 else ""
+                self.on_event(f"Note: {len(waiting_now)} page(s) are still waiting for you and were "
+                              f"not read: {preview}{more}")
+                self.on_event(f"  See them with: persistentllm needs {task.id}")
+                task.log("finished_with_waiting", count=len(waiting_now),
+                         urls=[w.url for w in waiting_now])
             self.on_event(f"Stopping: {reason}. Writing the report...")
             if not self._guarded(self.write_report):
                 return task
@@ -202,6 +264,7 @@ class Engine:
             self.on_event(f"Done. Report: {task.folder / 'report.md'}")
             return task
         except KeyboardInterrupt:
+            self._drain_inbox()
             task.status = T.STOPPED
             task.save()
             task.log("stopped_by_user")
@@ -282,6 +345,7 @@ class Engine:
     # ================================================================ one round
 
     def run_round(self) -> None:
+        self._drain_inbox()
         task = self.task
         number = task.rounds + 1
         self._round_gain = 0
@@ -373,6 +437,26 @@ class Engine:
         if read:
             parts.append("# Pages already read (re-read only if you need a different part)\n"
                          + "\n".join(f"- {x.url}" for x in read[-80:]))
+        arrived = task.waiting_pages(T.PAGE_ARRIVED)
+        if arrived:
+            lines = []
+            for w in arrived:
+                url = w.final_url or w.url
+                note = f" (requested as {w.url})" if w.final_url and w.final_url != w.url else ""
+                lines.append(f"- {url}{note} — {w.title or 'untitled'}; why: {w.why}")
+            parts.append("# Pages opened by you (ready to read)\n"
+                         "The person opened these in their browser. Read them now with fetch_page, "
+                         "exactly like any other page (find= and start= work):\n" + "\n".join(lines))
+        waiting = task.waiting_pages(T.PAGE_WAITING)
+        if waiting:
+            parts.append("# Pages waiting for the person (not available yet)\n"
+                         "Do not call fetch_page for these again; continue with other sources. "
+                         "You will be told when they arrive.\n"
+                         + "\n".join(f"- {w.url} — {w.why}" for w in waiting))
+        skipped = task.waiting_pages(T.PAGE_SKIPPED)
+        if skipped:
+            parts.append("# Pages the person skipped (not available)\nDo not call fetch_page for these.\n"
+                         + "\n".join(f"- {w.url} — {w.why}" for w in skipped))
         if number == 1 and not task.items:
             parts.append(PLANNING_NOTE)
         else:
@@ -467,27 +551,96 @@ class Engine:
     def _fetch(self, args: dict[str, Any]) -> str:
         task = self.task
         url = str(args.get("url", "")).strip()
+        why = str(args.get("why", "") or "").strip()
         if not url:
             return "Error: url is required."
+        self._drain_inbox()
+        with self._inbox_lock():
+            existing = task.find_waiting(url)
+            if existing is not None and existing.status in (T.PAGE_ARRIVED, T.PAGE_READ):
+                return self._serve_delivered(existing, args)
+            if existing is not None and existing.status == T.PAGE_WAITING:
+                task.touch_waiting(existing, why)
+                task.save()
+                task.log("needs_you_again", url=existing.url, requests=existing.requests)
+                return (f"{url} is still waiting for the person to open it; it is on the needs-you "
+                        f"list ({existing.why}). Continue with other sources; you'll be told when the "
+                        "page arrives.")
+            if existing is not None and existing.status == T.PAGE_SKIPPED:
+                return f"{url} was skipped by the person, so it isn't available. Continue with other sources."
         if self._fetcher is None:
             self._fetcher = Fetcher()
         try:
             page = self._fetcher.get(url, pages=args.get("pages"))
+        except BlockedError as exc:
+            return self._needs_you(url, why, exc)
         except FetchError as exc:
             task.add_source(T.Source(url=url, fetched_at=self.clock(), ok=False, error=str(exc)))
             task.save()
             task.log("fetch_failed", url=url, error=str(exc))
             return f"Couldn't read {url}: {exc} Try another source."
-        task.add_source(T.Source(url=page.url, title=page.title, kind=page.kind, fetched_at=self.clock(),
-                                 chars=len(page.text)))
+        via = getattr(page, "via", "") or T.VIA_FAST
+        with self._inbox_lock():
+            task.add_source(T.Source(url=page.url, title=page.title, kind=page.kind,
+                                     fetched_at=self.clock(), chars=len(page.text), via=via))
+            task.save()
+        task.log("fetch", url=page.url, kind=page.kind, chars=len(page.text), via=via)
+        return render(page, find=args.get("find"), start=args.get("start") or 0)
+
+    def _default_why(self) -> str:
+        open_items = self.task.open_items()
+        if open_items:
+            text = open_items[0].text.strip()
+            if len(text) > 160:
+                text = text[:157] + "..."
+            return f"Needed to answer {open_items[0].id}: {text}"
+        return f"Requested in research round {self.task.rounds + 1}"
+
+    def _needs_you(self, url: str, why: str, exc: BlockedError) -> str:
+        task = self.task
+        why_text = why or self._default_why()
+        with self._inbox_lock():
+            entry, added = task.add_waiting(url, why_text, error=str(exc), round=task.rounds + 1,
+                                            now=self.clock())
+            if entry is None:
+                task.log("needs_you_full", url=url, error=str(exc))
+                return (f"Couldn't read {url}: {exc} The needs-you list already has "
+                        f"{T.MAX_WAITING_PAGES} waiting pages, so this one wasn't added. "
+                        "Continue with other sources.")
+            task.save()
+        task.log("needs_you", url=url, why=entry.why, error=str(exc), added=added,
+                 requests=entry.requests)
+        if added:
+            count = len(task.waiting_pages(T.PAGE_WAITING))
+            self.on_event(f"Needs you ({count} waiting): {url} — {entry.why}")
+            if count == 1:
+                self.on_event("  Open it in your Chrome, pass any check, then send it with the "
+                              f"extension. See the list with: persistentllm needs {task.id}")
+        return (f"Couldn't read {url}: {exc} A person needs to open this page. It is on the "
+                f"needs-you list (why: {entry.why}). Continue with other sources; do not call "
+                "fetch_page for this URL again. You will be told when it arrives.")
+
+    def _serve_delivered(self, entry: T.WaitingPage, args: dict[str, Any]) -> str:
+        task = self.task
+        data = task.delivered_page(entry)
+        if not data:
+            return f"Couldn't open the saved copy of {entry.url}; the file is missing."
+        url = data.get("url") or entry.final_url or entry.url
+        page = Page(url=url, title=data.get("title", "") or entry.title, kind="html",
+                    text=data.get("text", ""), via=T.VIA_USER)
+        entry.status = T.PAGE_READ
+        task.add_source(T.Source(url=page.url, title=page.title, kind="html", fetched_at=self.clock(),
+                                 chars=len(page.text), via=T.VIA_USER))
         task.save()
-        task.log("fetch", url=page.url, kind=page.kind, chars=len(page.text))
+        task.log("fetch", url=page.url, kind="html", chars=len(page.text), via="user",
+                 from_waiting=entry.url)
         return render(page, find=args.get("find"), start=args.get("start") or 0)
 
     # ================================================================ review
 
     def review(self) -> None:
         """A skeptic pass before stopping. Sets self._review_ok; gaps become new work items."""
+        self._drain_inbox()
         task = self.task
         self._verdict = None
         before = len(task.items)
@@ -528,16 +681,63 @@ class Engine:
         task = self.task
         items = "\n".join(f"- {i.id} [{i.status}]: {i.text}" for i in task.items)
         last = task.assessments[-1] if task.assessments else None
-        read = "\n".join(f"- {x.url} ({x.kind})" for x in task.sources if x.ok) or "(none)"
+        read = "\n".join(f"- {x.url} ({x.kind}, read with {T.via_label(x.via)})"
+                         for x in task.sources if x.ok) or "(none)"
+        unread: list[str] = []
+        for w in task.ordered_waiting():
+            if w.status == T.PAGE_WAITING:
+                unread.append(f"- {w.url} — waiting for the person (not read): {w.why}")
+            elif w.status == T.PAGE_SKIPPED:
+                unread.append(f"- {w.url} — skipped by the person (not read): {w.why}")
+            elif w.status == T.PAGE_ARRIVED:
+                unread.append(f"- {w.final_url or w.url} — opened by you, not read yet: {w.why}")
+        for x in task.sources:
+            if not x.ok:
+                unread.append(f"- {x.url} — could not be read: {x.error or 'error'}")
+        unread_text = "\n".join(unread) or "(none)"
         return (f"# Task\n{task.goal}\n\n# Scope\n{task.scope.describe()}\n\n"
                 + (f"# Worker's last self-assessment\nConfidence {last.confidence:.0%}. Gaps: "
                    f"{'; '.join(last.gaps) or 'none'}\n\n" if last else "")
                 + f"# Questions\n{items or '(none)'}\n\n# Sources read\n{read}\n\n"
+                f"# Pages not read\n{unread_text}\n\n"
                 f"# Findings\n{self._findings_text(120_000)}")
 
     # ================================================================ report
 
+    def _report_pages_section(self) -> str:
+        """A plain-text record of how each page was read and which pages were never read."""
+        task = self.task
+        read = [x for x in task.sources if x.ok]
+        unread: list[str] = []
+        for w in task.ordered_waiting():
+            if w.status == T.PAGE_WAITING:
+                unread.append(f"- {w.url} — still waiting for you (not read): {w.why}")
+            elif w.status == T.PAGE_SKIPPED:
+                unread.append(f"- {w.url} — skipped by you (not read): {w.why}")
+            elif w.status == T.PAGE_ARRIVED:
+                unread.append(f"- {w.final_url or w.url} — opened by you, but not read before the "
+                              "task ended")
+        for x in task.sources:
+            if not x.ok:
+                unread.append(f"- {x.url} — could not be read: {x.error or 'error'}")
+        lines: list[str] = []
+        if read:
+            lines.append("## How sources were read")
+            lines.extend(f"- {x.url} — read in full ({T.via_label(x.via)})" for x in read)
+        if unread:
+            if lines:
+                lines.append("")
+            lines.append("## Pages not read")
+            lines.extend(unread)
+        still_waiting = task.waiting_pages(T.PAGE_WAITING)
+        if still_waiting:
+            lines.append("")
+            lines.append(f"_Note: {len(still_waiting)} page(s) were still waiting for you when the "
+                         "task finished and were not read._")
+        return "\n".join(lines)
+
     def write_report(self) -> None:
+        self._drain_inbox()
         task = self.task
         brief = f"# Why work stopped\n{task.stop_reason}\n\n" + self._state_brief(include_open=True)
         task.requests += 1
@@ -547,9 +747,13 @@ class Engine:
                  f"{task.active_seconds / 60:.0f} min of work, {len(task.findings)} findings, "
                  f"{read} sources read, {task.reviews} reviews. "
                  f"Stopped because {task.stop_reason}._\n")
+        body = result.text.strip()
+        extra = self._report_pages_section()
+        if extra:
+            body += "\n\n---\n\n" + extra
         # utf-8-sig adds a byte-order mark so Windows PowerShell 5.1 and Notepad show dashes and
         # quotes correctly instead of "â€”".
-        (task.folder / "report.md").write_text(result.text.strip() + stats, encoding="utf-8-sig")
+        (task.folder / "report.md").write_text(body + stats, encoding="utf-8-sig")
         task.log("report_written", chars=len(result.text))
 
 

@@ -1,11 +1,14 @@
+import http.client
 import json
 
 import pytest
 
-from persistentllm import tasks as T
+from persistentllm import storage, tasks as T
 from persistentllm.client import Result
 from persistentllm.engine import Engine, start_task
 from persistentllm.errors import UnsupportedRequest, UsageLimitReached
+from persistentllm.fetch import BlockedError, Page
+from persistentllm.inbox import InboxServer
 from persistentllm.scope import CONFIDENT, DIMINISHING, TIME, Scope, extract_json, interpret
 
 
@@ -319,3 +322,224 @@ def test_fetch_tool_reads_and_registers_sources():
     assert "Pages already read" in model.requests[2]["input"][0]["content"]
     report = (task.folder / "report.md").read_bytes()
     assert report.startswith(b"\xef\xbb\xbf") and b"1 sources read" in report
+
+
+# ------------------------------------------------------------------ browser fallback, needs you, pages opened by you
+
+class BlockedFetcher:
+    def __init__(self, pages=None):
+        self.calls = []
+        self.pages = pages or {}
+
+    def get(self, url, pages=None):
+        self.calls.append(url)
+        if url in self.pages:
+            return self.pages[url]
+        raise BlockedError('The site answered 403. In visible Chrome: The site showed a bot check '
+                           '(title "Just a moment...").', url=url, status=403)
+
+
+def test_blocked_page_goes_on_needs_list_and_research_keeps_going():
+    steeda = Page(url="https://steeda.com/x", title="Steeda", kind="html",
+                  text="Steeda page text " * 30, via="fast")
+    fetcher = BlockedFetcher({"https://steeda.com/x": steeda})
+    model = ScriptedModel([
+        result(call("fetch_page", url="https://steeda.com/x", why="steeda report"),
+               call("fetch_page", url="https://www.mustang7g.com/threads/x.1/", why="Whipple bumper reports")),
+        result(finish(0.5)),
+        result(finish(0.99, done=True)),
+    ])
+    events = []
+    task = Engine(make_task(min_rounds=1), model, on_event=events.append, fetcher=fetcher).run()
+
+    assert task.status == T.FINISHED and task.rounds == 2
+    assert [(s.url, s.via) for s in task.sources if s.ok] == [("https://steeda.com/x", "fast")]
+    assert len(task.waiting) == 1
+    entry = task.waiting[0]
+    assert entry.url == "https://www.mustang7g.com/threads/x.1/" and entry.status == T.PAGE_WAITING
+    assert entry.why == "Whipple bumper reports" and entry.round == 1
+    assert "403" in entry.error and "bot check" in entry.error
+    assert any(e.startswith("Needs you (1 waiting)") and "mustang7g" in e for e in events)
+    assert any("still waiting for you" in e for e in events)
+    assert any("persistentllm needs" in e for e in events)
+
+    # The model was told to continue, and round 2 lists the page as waiting (not available yet).
+    round1_outputs = [m["output"] for m in model.requests[1]["input"] if m.get("type") == "function_call_output"]
+    assert "needs-you list" in round1_outputs[1] and "Continue with other sources" in round1_outputs[1]
+    round2_brief = model.requests[2]["input"][0]["content"]
+    assert "# Pages waiting for the person (not available yet)" in round2_brief
+    assert "https://www.mustang7g.com/threads/x.1/" in round2_brief
+    assert "# Pages opened by you" not in round2_brief
+    assert fetcher.calls.count("https://www.mustang7g.com/threads/x.1/") == 1
+
+    report = (task.folder / "report.md").read_text(encoding="utf-8-sig")
+    assert "## How sources were read" in report
+    assert "- https://steeda.com/x — read in full (fast reader)" in report
+    assert "## Pages not read" in report and "https://www.mustang7g.com/threads/x.1/" in report
+    assert "still waiting for you (not read): Whipple bumper reports" in report
+    assert "1 page(s) were still waiting for you when the task finished and were not read." in report
+    log = (task.folder / "log.jsonl").read_text(encoding="utf-8")
+    assert "needs_you" in log and "finished_with_waiting" in log
+
+
+def test_needs_list_dedupes_caps_and_refuses_extra_pages_in_engine():
+    task = make_task()
+    events = []
+    fetcher = BlockedFetcher()
+    engine = Engine(task, ScriptedModel([]), on_event=events.append, fetcher=fetcher)
+    outputs = [engine.execute(call("fetch_page", url=f"https://lmr.com/item/{i}", why=f"why {i}"), 1)
+               for i in range(T.MAX_WAITING_PAGES)]
+    overflow = engine.execute(call("fetch_page", url="https://lmr.com/item/overflow", why="later"), 1)
+    duplicate = engine.execute(call("fetch_page", url="https://www.lmr.com/item/0/?utm_source=x",
+                                    why="why 0 again"), 1)
+    assert "already has 10 waiting pages" in overflow and "wasn't added" in overflow
+    assert "still waiting for the person" in duplicate
+    # the overflow was tried once, but the duplicate (already listed) never hit the site again
+    assert len(fetcher.calls) == T.MAX_WAITING_PAGES + 1
+    assert fetcher.calls.count("https://lmr.com/item/0") == 1
+    assert len(task.waiting) == T.MAX_WAITING_PAGES
+    assert task.waiting[0].requests == 2 and task.waiting[0].why == "why 0 again"
+    assert task.ordered_waiting()[0] is task.waiting[0]
+    assert sum(1 for e in events if e.startswith("Needs you")) == T.MAX_WAITING_PAGES
+
+    task.waiting[1].status = T.PAGE_SKIPPED
+    skipped_reply = engine.execute(call("fetch_page", url="https://lmr.com/item/1"), 2)
+    assert "skipped by the person" in skipped_reply
+
+
+def test_browser_source_is_recorded_with_browser_method_and_shown_in_report():
+    thread = Page(url="https://mustang7g.com/t/1", title="Mustang7G thread", kind="html",
+                  text="Whipple fits the Dark Horse bumper " * 20, via="browser")
+    fetcher = BlockedFetcher({"https://mustang7g.com/t/1": thread})
+    model = ScriptedModel([
+        result(call("fetch_page", url="https://mustang7g.com/t/1", why="forum thread")),
+        result(finish(0.5)),
+        result(finish(0.99, done=True)),
+    ])
+    task = Engine(make_task(min_rounds=1), model, on_event=lambda _: None, fetcher=fetcher).run()
+    assert [(s.url, s.via) for s in task.sources] == [("https://mustang7g.com/t/1", "browser")]
+    report = (task.folder / "report.md").read_text(encoding="utf-8-sig")
+    assert "- https://mustang7g.com/t/1 — read in full (browser)" in report
+    assert "## Pages not read" not in report
+
+
+def post_capture(port, payload, token):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    headers = {"Origin": "chrome-extension://" + "a" * 32, "X-PersistentLLM-Token": token,
+               "Content-Type": "application/json"}
+    conn.request("POST", "/capture", body=json.dumps(payload).encode(), headers=headers)
+    resp = conn.getresponse()
+    data = resp.read()
+    conn.close()
+    return resp.status, json.loads(data)
+
+
+def test_page_opened_by_user_is_announced_read_with_find_and_start_and_shown_in_report(isolated_home):
+    token = "tok-engine-test-0123456789abcdef"
+    thread_url = "https://www.mustang7g.com/threads/whipple.123/"
+    final_url = "https://mustang7g.com/threads/whipple.123/post-1?utm_source=newsletter"
+    text = (("Intro paragraph about the build. " * 40)
+            + "The heat exchanger clears the Dark Horse bumper with 5 mm to spare. "
+            + ("More posts follow. " * 40))
+    task = make_task(min_rounds=1)
+    server = InboxServer(tasks=[task], token=token, port=0).start()
+    events = []
+    sent = {}
+
+    def on_event(message):
+        events.append(message)
+        if message.startswith("Needs you") and "sent" not in sent:
+            sent["sent"] = True
+            sent["result"] = post_capture(server.port, {
+                "url": final_url, "title": "Whipple + Dark Horse bumper", "text": text}, token)
+
+    try:
+        model = ScriptedModel([
+            result(call("fetch_page", url=thread_url, why="forum reports on bumper fitment"),
+                   finish(0.5)),
+            result(call("fetch_page", url=thread_url, start=0),
+                   call("fetch_page", url=final_url, find="heat exchanger"),
+                   call("record_finding", text="Heat exchanger clears the bumper", sources=[final_url],
+                        confidence="high")),
+            result(finish(0.99, done=True)),
+        ])
+        task = Engine(task, model, on_event=on_event, fetcher=BlockedFetcher(), inbox=server).run()
+    finally:
+        server.stop()
+
+    assert sent["result"][0] == 200 and sent["result"][1]["ok"]
+    assert task.status == T.FINISHED and task.rounds == 2
+    assert any("Got a page from your browser" in e for e in events)
+    entry = task.waiting[0]
+    assert entry.status == T.PAGE_READ and entry.final_url == final_url
+    assert entry.title == "Whipple + Dark Horse bumper" and entry.page_id == "page-1"
+
+    # The next round is told which page arrived and how to read it.
+    round2_brief = model.requests[1]["input"][0]["content"]
+    assert "# Pages opened by you (ready to read)" in round2_brief
+    assert final_url in round2_brief and "Whipple + Dark Horse bumper" in round2_brief
+    assert "# Pages waiting for the person" not in round2_brief
+
+    # fetch_page reads the saved page like any other page, including start= and find=.
+    outputs = [m["output"] for m in model.requests[2]["input"] if m.get("type") == "function_call_output"]
+    assert "Intro paragraph about the build." in outputs[0] and "More posts follow." in outputs[0]
+    assert "Whipple + Dark Horse bumper" in outputs[0]
+    assert "Passages mentioning: heat exchanger" in outputs[1]
+    assert "heat exchanger clears the Dark Horse bumper" in outputs[1]
+
+    assert [(s.url, s.ok, s.via) for s in task.sources] == [(final_url, True, "user")]
+    report = (task.folder / "report.md").read_text(encoding="utf-8-sig")
+    assert f"- {final_url} — read in full (opened by you)" in report
+    assert "1 sources read" in report and "## Pages not read" not in report
+    log = (task.folder / "log.jsonl").read_text(encoding="utf-8")
+    assert "page_arrived" in log and token not in log
+
+
+def test_skip_from_another_process_is_applied_and_inbox_stops_listing_it(isolated_home):
+    task = make_task()
+    entry, _ = task.add_waiting("https://lmr.com/a", "price", round=1)
+    task.save()
+    server = InboxServer(tasks=[task], token="tok-skip-test-0123456789abcdef", port=0).start()
+    try:
+        # Simulate `persistentllm needs ID --skip 1` in another terminal.
+        disk = T.load_task(task.id)
+        disk.waiting[0].status = T.PAGE_SKIPPED
+        disk.save()
+        storage.write_private_json(task.folder / "skipped.json", {"urls": ["https://lmr.com/a"]})
+        assert server.needs_payload()["pages"] == []
+        engine = Engine(task, ScriptedModel([]), on_event=lambda _: None,
+                        fetcher=BlockedFetcher(), inbox=server)
+        engine._drain_inbox()
+        assert entry.status == T.PAGE_SKIPPED
+        reply = engine.execute(call("fetch_page", url="https://lmr.com/a"), 2)
+        assert "skipped by the person" in reply
+    finally:
+        server.stop()
+
+
+def test_report_marks_how_each_page_was_read_and_pages_never_read():
+    task = make_task(min_rounds=1)
+    task.sources = [
+        T.Source(url="https://fast.example/a", kind="html", ok=True, via=T.VIA_FAST),
+        T.Source(url="https://browser.example/b", kind="html", ok=True, via=T.VIA_BROWSER),
+        T.Source(url="https://user.example/c", kind="html", ok=True, via=T.VIA_USER),
+        T.Source(url="https://fail.example/d", kind="html", ok=False, error="The site answered 404."),
+    ]
+    task.waiting = [
+        T.WaitingPage(url="https://wait.example/e", why="forum reports", status=T.PAGE_WAITING, error="403"),
+        T.WaitingPage(url="https://skip.example/f", why="not needed", status=T.PAGE_SKIPPED),
+        T.WaitingPage(url="https://arrived.example/g", why="part page", status=T.PAGE_ARRIVED,
+                      final_url="https://arrived.example/g/post-1", title="Arrived"),
+    ]
+    engine = Engine(task, ScriptedModel([]), on_event=lambda _: None)
+    section = engine._report_pages_section()
+    assert "## How sources were read" in section
+    assert "- https://fast.example/a — read in full (fast reader)" in section
+    assert "- https://browser.example/b — read in full (browser)" in section
+    assert "- https://user.example/c — read in full (opened by you)" in section
+    assert "## Pages not read" in section
+    assert "- https://wait.example/e — still waiting for you (not read): forum reports" in section
+    assert "- https://skip.example/f — skipped by you (not read): not needed" in section
+    assert "https://arrived.example/g/post-1 — opened by you, but not read before the task ended" in section
+    assert "- https://fail.example/d — could not be read: The site answered 404." in section
+    assert "1 page(s) were still waiting for you when the task finished and were not read." in section

@@ -3,8 +3,8 @@ import json
 import httpx
 import pytest
 
-from persistentllm.fetch import (FetchError, Fetcher, check_public_url, find_passages, html_to_text,
-                                 parse_pages, render)
+from persistentllm.fetch import (BlockedError, FetchError, Fetcher, Page, UnsafeUrlError, challenge_reason,
+                                 check_public_url, find_passages, html_to_text, parse_pages, render)
 
 
 def public(_host):
@@ -125,3 +125,119 @@ def test_find_passages_ranks_matches():
     out = find_passages(text, "heat exchanger bumper", 2000)
     assert "heat exchanger clears" in out and len(out) < 1000
     assert "none of these words" in find_passages("abc", "zzzz", 100)
+
+
+# ------------------------------------------------------------------ browser fallback
+
+class FakeBrowser:
+    def __init__(self, page=None, error=None):
+        self.calls = []
+        self.page = page
+        self.error = error
+
+    def get(self, url):
+        self.calls.append(url)
+        if self.error:
+            raise self.error
+        return self.page
+
+
+CHALLENGE_HTML = ("<html><head><title>Just a moment...</title></head><body>"
+                  "<p>Checking your browser before accessing example.com.</p></body></html>")
+
+
+def test_403_falls_back_to_visible_browser_and_is_cached():
+    fake = FakeBrowser(page=Page(url="https://mustang7g.com/t/1", title="Forum thread", kind="html",
+                                 text="Real forum post about the Whipple bumper", via="browser"))
+    f = Fetcher(http=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(403))),
+                resolve=public, browser=fake)
+    page = f.get("https://mustang7g.com/t/1")
+    assert page.via == "browser" and "Real forum post" in page.text
+    assert fake.calls == ["https://mustang7g.com/t/1"]
+    f.get("https://mustang7g.com/t/1")
+    assert fake.calls == ["https://mustang7g.com/t/1"]  # cached, browser not opened again
+
+
+def test_challenge_page_with_200_is_not_saved_as_content_and_falls_back():
+    fake = FakeBrowser(error=BlockedError('The site showed a bot check (title "Just a moment...").',
+                                          url="https://lmr.com/x", status=200))
+    f = Fetcher(http=httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, text=CHALLENGE_HTML, headers={"content-type": "text/html"}))),
+        resolve=public, browser=fake)
+    with pytest.raises(BlockedError) as info:
+        f.get("https://lmr.com/x")
+    assert "Just a moment" in info.value.reason and "In visible Chrome" in info.value.reason
+    assert info.value.status == 200 and fake.calls == ["https://lmr.com/x"]
+
+
+def test_challenge_page_with_200_is_read_when_browser_succeeds():
+    fake = FakeBrowser(page=Page(url="https://lmr.com/x", title="LMR bumper", kind="html",
+                                 text="Bumper fits 2024+ GT", via="browser"))
+    f = Fetcher(http=httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, text=CHALLENGE_HTML, headers={"content-type": "text/html"}))),
+        resolve=public, browser=fake)
+    page = f.get("https://lmr.com/x")
+    assert page.via == "browser" and "Bumper fits" in page.text
+    assert "Just a moment" not in page.text and "Checking your browser" not in page.text
+
+
+def test_reddit_403_opens_original_thread_url_in_browser_not_json():
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(403)
+
+    fake = FakeBrowser(page=Page(url="https://www.reddit.com/r/x/comments/abc/t/", title="Thread",
+                                 kind="html", text="comments", via="browser"))
+    f = Fetcher(http=httpx.Client(transport=httpx.MockTransport(handler)), resolve=public, browser=fake)
+    thread = "https://www.reddit.com/r/x/comments/abc/t/"
+    page = f.get(thread)
+    assert ".json?" in seen[0] and fake.calls == [thread] and page.via == "browser"
+
+
+def test_browser_unavailable_or_off_is_a_blocked_error():
+    f = Fetcher(http=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(403))),
+                resolve=public, browser=False)
+    with pytest.raises(BlockedError, match="Browser fallback is off"):
+        f.get("https://example.com/")
+    fake = FakeBrowser(error=FetchError('Playwright isn\'t installed. Install the optional extra'))
+    f = Fetcher(http=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(403))),
+                resolve=public, browser=fake)
+    with pytest.raises(BlockedError, match="isn't installed"):
+        f.get("https://example.com/")
+
+
+def test_browser_safety_error_is_not_treated_as_a_blocked_page():
+    fake = FakeBrowser(error=UnsafeUrlError("127.0.0.1 is a local or private address"))
+    f = Fetcher(http=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(403))),
+                resolve=public, browser=fake)
+    with pytest.raises(UnsafeUrlError):
+        f.get("https://example.com/")
+
+
+def test_404_stays_a_plain_fetch_error_and_does_not_open_browser():
+    fake = FakeBrowser(page=Page(url="https://example.com/", title="", kind="html", text="x"))
+    f = Fetcher(http=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(404))),
+                resolve=public, browser=fake)
+    with pytest.raises(FetchError) as info:
+        f.get("https://example.com/")
+    assert not isinstance(info.value, BlockedError) and fake.calls == []
+
+
+def test_normal_page_uses_fast_reader_only():
+    fake = FakeBrowser()
+    f = Fetcher(http=httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, text="<title>Ok</title><p>Hello</p>",
+                                 headers={"content-type": "text/html"}))),
+        resolve=public, browser=fake)
+    page = f.get("https://example.com/")
+    assert page.via == "fast" and fake.calls == []
+
+
+def test_challenge_reason_ignores_long_articles_mentioning_human_checks():
+    text = "In the forum, people ask how to verify you are human with Cloudflare. " * 200
+    assert challenge_reason("Whipple thread", text) == ""
+    assert "Just a moment" in challenge_reason("Just a moment...", "small")
+    assert "Prove your humanity" in challenge_reason("Prove your humanity", "Please wait")
+    assert challenge_reason("Title", "small", '<div id="challenge-running"></div>')

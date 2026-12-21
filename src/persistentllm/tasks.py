@@ -214,6 +214,15 @@ class Task:
             return None
         return storage.read_json(self.folder / "pages" / f"{entry.page_id}.json")
 
+    def external_skips(self) -> list[str]:
+        """Pages skipped from another process (for example `persistentllm needs ID --skip N`
+        while this task is running), kept in skipped.json so a task save can't undo them."""
+        data = storage.read_json(self.folder / "skipped.json") or {}
+        urls = data.get("urls", [])
+        if not isinstance(urls, list):
+            return []
+        return [str(u) for u in urls if isinstance(u, str)]
+
     @property
     def last_confidence(self) -> float:
         return self.assessments[-1].confidence if self.assessments else 0.0
