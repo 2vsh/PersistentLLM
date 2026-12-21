@@ -543,3 +543,37 @@ def test_report_marks_how_each_page_was_read_and_pages_never_read():
     assert "https://arrived.example/g/post-1 — opened by you, but not read before the task ended" in section
     assert "- https://fail.example/d — could not be read: The site answered 404." in section
     assert "1 page(s) were still waiting for you when the task finished and were not read." in section
+
+
+class OnePageInbox:
+    """Delivers a page the person opened once `when()` is true."""
+
+    def __init__(self, when):
+        self.when, self.sent = when, False
+
+    def drain(self, task):
+        if self.sent or not self.when():
+            return []
+        self.sent = True
+        entry = task.waiting[0]
+        entry.status, entry.page_id, entry.final_url = T.PAGE_ARRIVED, "page-1", entry.url
+        storage.write_private_json(task.folder / "pages" / "page-1.json",
+                                   {"url": entry.url, "title": "Thread", "text": "Post text " * 30})
+        return [entry]
+
+
+@pytest.mark.parametrize("read_it", [True, False])
+@pytest.mark.parametrize("during_review", [True, False])
+def test_opened_page_gets_one_round_before_finishing(read_it, during_review):
+    url = "https://mustang7g.com/threads/x.1/"
+    task = make_task(min_rounds=1)
+    task.add_waiting(url, "Fitment", round=1)
+    steps = [result(finish(0.99, done=True))]
+    if read_it:
+        steps.append(result(call("fetch_page", url=url)))
+    steps.append(result(finish(0.99, done=True)))
+    model = ScriptedModel(steps)
+    ready = (lambda: task.reviews >= 1) if during_review else (lambda: task.rounds >= 1)
+    Engine(task, model, on_event=lambda _m: None, inbox=OnePageInbox(ready)).run()
+    assert task.status == T.FINISHED and task.rounds == 2
+    assert task.waiting[0].status == (T.PAGE_READ if read_it else T.PAGE_ARRIVED)

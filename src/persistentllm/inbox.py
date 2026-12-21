@@ -6,7 +6,8 @@ of pages that are on a task's "needs you" list. This module runs a small HTTP se
   - listens on 127.0.0.1 only (never other interfaces)
   - requires a random pairing token kept in <data folder>/extension.json (sent in a header,
     never in the URL, and never logged)
-  - requires a Chrome-extension Origin
+  - requires a Chrome-extension Origin (Chrome leaves Origin out of an extension's GET requests,
+    so a GET without one is accepted when the token is right)
   - limits the request body and page text size
 
 Captured pages wait in memory until the engine drains them (on the engine's thread), so
@@ -278,7 +279,8 @@ class InboxServer:
                     self._reply(403, {"ok": False, "error": "Forbidden host."})
                     return False
                 origin = self.headers.get("Origin", "")
-                if not server._origin_ok(origin):
+                missing_on_get = not origin and self.command == "GET"
+                if not missing_on_get and not server._origin_ok(origin):
                     self._reply(403, {"ok": False, "error": "Forbidden origin."})
                     return False
                 if not server._token_ok(self.headers.get("X-PersistentLLM-Token")):

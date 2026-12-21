@@ -18,6 +18,8 @@ on this computer. Tabs that are not on the list are ignored. Requires Chrome and
 
 - Start or resume a task (`persistentllm run ...` / `persistentllm resume ID`). The inbox
   listens on `127.0.0.1` while the task is running.
+- For a paused or finished task, run `persistentllm listen ID` instead, send the pages, then
+  `persistentllm resume ID`. A finished task reopens, reads them and writes a new report.
 - When PersistentLLM says a page needs you, run `persistentllm needs ID` to see the list.
 - Open the first waiting page in your normal Chrome and pass any bot check yourself.
 - Press **Ctrl+Shift+Y**. The page's title, URL and visible text are sent to the app and the

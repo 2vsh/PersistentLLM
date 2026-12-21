@@ -328,3 +328,31 @@ def test_browser_empty_or_stuck_page_is_blocked():
     site = FakeSite({url: {"states": [state("", "", ready="loading")]}})
     with pytest.raises(BlockedError, match="no readable content"):
         reader(site, wait_seconds=1.0, poll_seconds=0.5).get(url)
+
+
+def test_403_check_page_that_reloads_into_the_real_page_is_read():
+    url = "https://www.mustang7g.com/threads/whipple.123/"
+    site = FakeSite({url: {"status": 403, "states": [
+        {**state("Just a moment...", "one moment"), "status": 403},
+        {**state("Loading", "short"), "status": 403},
+        {**state("Real thread"), "status": 200}]}})
+    assert reader(site).get(url).title == "Real thread"
+
+
+def test_403_that_never_clears_is_blocked_after_the_full_wait():
+    url = "https://lmr.com/item/x"
+    site = FakeSite({url: {"status": 403, "states": [{**state("lmr.com", "Refused"), "status": 403}]}})
+    clock = FakeClock()
+    with pytest.raises(BlockedError, match="403"):
+        reader(site, clock=clock).get(url)
+    assert clock.t >= 20
+
+
+def test_waiting_lets_the_page_keep_loading():
+    waits = []
+
+    class Page:
+        def wait_for_timeout(self, ms):
+            waits.append(ms)
+    BrowserReader(resolve=public_resolver)._pause(Page(), 0.5)
+    assert waits == [500]

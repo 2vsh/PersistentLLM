@@ -34,6 +34,11 @@ function urlParts(raw) {
   let path = u.pathname || "";
   if (path.length > 1) path = path.replace(/\/+$/, "");
   if (path === "/") path = "";
+  if (host === "reddit.com" || host.endsWith(".reddit.com")) {
+    // The title after a Reddit thread id is optional.
+    const thread = path.match(/^(\/r\/[^/]+\/comments\/[^/]+)\/[^/]+$/i);
+    if (thread) path = thread[1];
+  }
   const pairs = [];
   for (const [k, v] of u.searchParams.entries()) {
     if (!isTracking(k)) pairs.push([k, v]);
@@ -48,16 +53,13 @@ function canonicalUrl(raw) {
   return p ? p.host + p.path + (p.query ? "?" + p.query : "") : String(raw || "").trim();
 }
 
-function looseMatch(a, b) {
-  const pa = urlParts(a);
-  const pb = urlParts(b);
-  if (!pa || !pb || pa.host !== pb.host || pa.query !== pb.query) return false;
-  if (pa.path === pb.path) return true;
-  const [s, l] = pa.path.length <= pb.path.length ? [pa.path, pb.path] : [pb.path, pa.path];
-  if (!s || !l.startsWith(s + "/")) return false;
-  const firstExtra = l.slice(s.length).replace(/^\/+/, "").split("/")[0].toLowerCase();
-  // /threads/x/page-2 is another page of the thread, not a redirect of /threads/x.
-  return !/^(page|p)?[-_]?\d+$|^page$/.test(firstExtra);
+// Could opening `listed` have ended at `opened`? The same page, or a post in that thread.
+function looseMatch(opened, listed) {
+  const a = urlParts(opened);
+  const b = urlParts(listed);
+  if (!a || !b || a.host !== b.host || a.query !== b.query) return false;
+  if (a.path === b.path) return true;
+  return !!b.path && a.path.startsWith(b.path) && /^\/post-\d+$/.test(a.path.slice(b.path.length));
 }
 
 function findOnList(url, pages) {

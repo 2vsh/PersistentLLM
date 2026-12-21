@@ -241,3 +241,12 @@ def test_challenge_reason_ignores_long_articles_mentioning_human_checks():
     assert "Just a moment" in challenge_reason("Just a moment...", "small")
     assert "Prove your humanity" in challenge_reason("Prove your humanity", "Please wait")
     assert challenge_reason("Title", "small", '<div id="challenge-running"></div>')
+
+
+def test_challenge_reason_ignores_ordinary_pages_using_the_same_words():
+    for title in ("Best captcha tips", "Fixing access denied errors on SYNC 4", "Airport security check wait times"):
+        assert challenge_reason(title, "A short post.") == "", title
+    # Cloudflare adds this script to ordinary pages too.
+    assert challenge_reason("Grille", "Real content. " * 200, "<script src='/cdn-cgi/challenge-platform/x.js'>") == ""
+    for title in ("Access Denied", "Attention Required! | Cloudflare", "Reddit - Prove your humanity"):
+        assert challenge_reason(title, "Blocked."), title

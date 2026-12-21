@@ -14,13 +14,24 @@ def test_canonical_url_removes_small_differences():
     assert canonical_url("ftp://example.com/a") == "ftp://example.com/a"
 
 
-def test_loose_match_handles_redirect_path_segment():
-    assert urls_match("https://mustang7g.com/threads/x.1/post-1", "https://www.mustang7g.com/threads/x.1/")
-    assert loose_url_match("https://mustang7g.com/threads/x.1/post-1", "https://mustang7g.com/threads/x.1")
-    # other pages of the same thread, or other sites, don't match
-    assert not urls_match("https://mustang7g.com/threads/x.1/page-2", "https://mustang7g.com/threads/x.1/")
-    assert not urls_match("https://mustang7g.com/threads/x.1/", "https://mustang7g.com/threads/x.2/")
-    assert not urls_match("https://a.com/x", "https://b.com/x")
-    assert not urls_match("https://example.com/", "https://example.com/anything")
-    assert not urls_match("https://example.com/a?page=2", "https://example.com/a?page=3")
-    assert not urls_match("https://example.com/a?x=1", "https://example.com/a")
+def test_only_a_post_redirect_matches_loosely():
+    thread, post = "https://www.mustang7g.com/threads/x.1/", "https://mustang7g.com/threads/x.1/post-1"
+    assert loose_url_match(post, thread)
+    # One way only: the thread is not the post, and asking for a post is not asking for the thread.
+    assert not loose_url_match(thread, post) and not urls_match(post, thread)
+    for a, b in [("https://mustang7g.com/threads/x.1/page-2", thread),
+                 ("https://mustang7g.com/threads/x.2/", thread),
+                 ("https://lmr.com/products/bumper", "https://lmr.com/products"),
+                 ("https://mustang7g.com/forums/threads/x.1/", "https://mustang7g.com/forums"),
+                 ("https://a.com/x", "https://b.com/x"),
+                 ("https://example.com/anything", "https://example.com/"),
+                 ("https://example.com/a?page=2", "https://example.com/a?page=3"),
+                 ("https://example.com/a?x=1", "https://example.com/a")]:
+        assert not urls_match(a, b) and not loose_url_match(a, b), (a, b)
+
+
+def test_reddit_thread_title_is_optional_but_comments_and_subreddits_differ():
+    base = "https://www.reddit.com/r/Mustang"
+    assert urls_match(f"{base}/comments/1i18toe/", f"{base}/comments/1i18toe/front_bumper_swap/")
+    assert not urls_match(f"{base}/comments/1i18toe/", f"{base}/comments/1i18toe/front_bumper_swap/m123/")
+    assert not urls_match(base, f"{base}/comments/1i18toe/front_bumper_swap/")

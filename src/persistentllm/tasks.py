@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import storage
-from .matching import canonical_url, loose_url_match
+from .matching import canonical_url
 from .scope import Scope
 
 # Task statuses
@@ -165,15 +165,12 @@ class Task:
         return [w for w in self.ordered_waiting() if status is None or w.status == status]
 
     def find_waiting(self, url: str) -> WaitingPage | None:
-        """Find the entry for a URL, preferring an exact normalized match over a loose one."""
+        """Find the entry for the same page, by its listed address or the one it was opened at."""
         key = canonical_url(url)
-        candidates = list(self.waiting)
-        for w in candidates:
+        for w in self.waiting:
             if canonical_url(w.url) == key or (w.final_url and canonical_url(w.final_url) == key):
                 return w
-        loose = [w for w in candidates
-                 if loose_url_match(url, w.url) or (w.final_url and loose_url_match(url, w.final_url))]
-        return loose[0] if len(loose) == 1 else None
+        return None
 
     def add_waiting(self, url: str, why: str, error: str = "", round: int = 0,
                     now: float = 0.0) -> tuple[WaitingPage | None, bool]:

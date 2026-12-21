@@ -63,10 +63,12 @@ class BlockedError(FetchError):
 BLOCKED_STATUSES = (403, 429, 503)
 
 # Bot-check pages can return HTTP 200, so the content itself is checked as well as the status.
-CHALLENGE_TITLES = ("just a moment", "attention required", "prove your humanity", "are you a robot",
-                    "checking your browser", "please verify you are a human", "human verification",
-                    "security check", "access denied", "ddos-guard", "verify you are human",
-                    "bot check", "captcha")
+CHALLENGE_TITLES = ("just a moment", "prove your humanity", "are you a robot", "checking your browser",
+                    "verify you are a human", "verify you are human", "ddos-guard")
+# Ordinary pages use these words too, so they only count as a whole title (or "<title> | Site").
+CHALLENGE_WHOLE_TITLES = {"attention required", "human verification", "security check", "access denied",
+                          "bot check", "captcha"}
+CHALLENGE_MAX_CHARS = 1500   # check pages are short; anything longer is real content
 CHALLENGE_TEXTS = ("just a moment...", "checking your browser", "verify you are human",
                    "prove your humanity", "enable javascript and cookies to continue",
                    "checking if the site connection is secure",
@@ -82,16 +84,17 @@ CHALLENGE_HTML = ("cf-browser-verification", "_cf_chl_opt", "cf_chl_",
 
 def challenge_reason(title: str, text: str, markup: str = "") -> str:
     """A short description if the page looks like a bot check, otherwise ''."""
+    low_text = re.sub(r"\s+", " ", (text or "").strip().lower())
+    if len(low_text) > CHALLENGE_MAX_CHARS:
+        return ""
     clean_title = re.sub(r"\s+", " ", (title or "").strip())
     low_title = clean_title.lower()
-    for marker in CHALLENGE_TITLES:
-        if marker in low_title:
-            return f'title "{clean_title[:80]}"'
-    low_text = re.sub(r"\s+", " ", (text or "").lower())
-    if len(low_text) < 5000:
-        for marker in CHALLENGE_TEXTS:
-            if marker in low_text:
-                return f'text "{marker}"'
+    parts = {p.strip(" .!?") for p in re.split(r"\||:| [-\u2013\u2014] ", low_title)}
+    if any(m in low_title for m in CHALLENGE_TITLES) or parts & CHALLENGE_WHOLE_TITLES:
+        return f'title "{clean_title[:80]}"'
+    for marker in CHALLENGE_TEXTS:
+        if marker in low_text:
+            return f'text "{marker}"'
     if markup:
         low_html = markup[:200_000].lower()
         for marker in CHALLENGE_HTML:

@@ -177,6 +177,7 @@ class Engine:
         self._round_finished: T.Assessment | None = None
         self._fetcher = fetcher
         self.inbox = inbox
+        self._offered: set[str] = set()   # opened pages a round has already been told about
         self._hard_stop = False
         self._review_ok = False
         self._verdict: dict[str, Any] | None = None
@@ -218,6 +219,10 @@ class Engine:
             self.on_event(f"Got a page from your browser: {entry.title or url}")
             self.on_event(f"  It is ready to read in the next research round: {url}")
 
+    def _unread_arrivals(self) -> bool:
+        """Pages the person opened that no round has been offered yet."""
+        return any(w.page_id not in self._offered for w in self.task.waiting_pages(T.PAGE_ARRIVED))
+
     # ================================================================ main loop
 
     def run(self) -> T.Task:
@@ -233,11 +238,15 @@ class Engine:
             while True:
                 self._drain_inbox()
                 reason = self.stop_reason()
+                if reason and not self._hard_stop and self._unread_arrivals():
+                    self.on_event("Reading the pages you opened before finishing.")
+                    reason = ""
                 if reason and not self._hard_stop and task.reviews < self.max_reviews():
                     if not self._guarded(self.review):
                         self._drain_inbox()
                         return task
-                    if not self._review_ok:
+                    self._drain_inbox()
+                    if not self._review_ok or self._unread_arrivals():
                         continue
                 if reason:
                     break
@@ -351,6 +360,7 @@ class Engine:
         self._round_gain = 0
         self._round_finished = None
         started = self.clock()
+        self._offered.update(w.page_id for w in task.waiting_pages(T.PAGE_ARRIVED))
         task.log("round_start", round=number)
         self.on_event(f"Round {number}: {len(task.open_items())} open questions, "
                       f"{len(task.findings)} findings so far")

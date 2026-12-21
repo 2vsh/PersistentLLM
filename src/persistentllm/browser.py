@@ -47,8 +47,10 @@ READ_JS = r"""/*pllm:read*/ () => {
     '#challenge-running, #challenge-form, #challenge-stage, #cf-challenge-running, ' +
     '#cf-please-wait, #cf-wrapper');
   const challenge = !!(el && el.getClientRects().length > 0);
+  // The status of the page showing now: a check page (403) can reload itself into the real page.
+  const nav = performance.getEntriesByType('navigation')[0];
   return {title: document.title || '', text: text, ready: document.readyState || '',
-          challenge: challenge};
+          challenge: challenge, status: (nav && nav.responseStatus) || 0};
 }"""
 
 SCROLL_JS = r"""/*pllm:scroll*/ () => {
@@ -99,7 +101,7 @@ class BrowserReader:
                  resolve: Callable[[str], list[str]] | None = None,
                  wait_seconds: float = WAIT_SECONDS, poll_seconds: float = POLL_SECONDS,
                  site_pause: float = SITE_PAUSE_SECONDS, settle_seconds: float = SETTLE_SECONDS,
-                 sleep: Callable[[float], Any] = time.sleep,
+                 sleep: Callable[[float], Any] | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  channel: str = "chrome", headless: bool = False,
                  playwright_factory: Callable[[], Any] | None = None,
@@ -136,11 +138,22 @@ class BrowserReader:
             if last is not None:
                 wait = self.site_pause - (self.clock() - last)
                 if wait > 0:
-                    self.sleep(wait)
+                    (self.sleep or time.sleep)(wait)
             try:
                 return self._fetch_in_browser(url)
             finally:
                 self._last_at[site] = self.clock()
+
+    def _pause(self, page: Any, seconds: float) -> None:
+        """Wait while the page keeps loading. time.sleep would freeze Playwright's request guard,
+        and with it every request the page is making."""
+        if self.sleep is not None:
+            self.sleep(seconds)
+            return
+        try:
+            page.wait_for_timeout(seconds * 1000)
+        except Exception:  # noqa: BLE001 - page closed or crashed
+            time.sleep(seconds)
 
     # ---------------------------------------------------------------- setup
 
@@ -265,12 +278,10 @@ class BrowserReader:
                 after_url = str(getattr(page, "url", "") or final_url)
                 self._check_page_url(after_url)
                 after = self._read(page)
-                reason = self._challenge(after) if after is not None else ""
-                if after is None or reason:
+                refusal = self._refusal(after, status) if after is not None else ""
+                if after is None or refusal:
                     if page_number == 0:
-                        detail = reason or "the page couldn't be read"
-                        raise BlockedError(f"The site showed a bot check ({detail})." if reason
-                                           else "The page couldn't be read in Chrome.", url=url,
+                        raise BlockedError(refusal or "The page couldn't be read in Chrome.", url=url,
                                            status=status)
                     break
                 page_title = str(after.get("title") or info.get("title") or "").strip()
@@ -329,30 +340,28 @@ class BrowserReader:
         final_url = str(getattr(page, "url", "") or url)
         self._check_page_url(final_url)
         status = getattr(response, "status", None) if response is not None else None
-        if status in BLOCKED_STATUSES:
-            raise BlockedError(f"The site answered {status}.", url=url, status=status)
 
         deadline = self.clock() + self.wait_seconds
         info: dict[str, Any] | None = None
-        reason = ""
+        refusal = ""
         while True:
             info = self._read(page)
             if info is not None:
-                reason = self._challenge(info)
+                refusal = self._refusal(info, status)
                 title = str(info.get("title") or "").strip()
                 text = str(info.get("text") or "").strip()
                 ready = str(info.get("ready") or "")
-                if not reason and ready == "complete" and text:
-                    return final_url, status, info
-                if not reason and self.clock() >= deadline and (title or text):
-                    return final_url, status, info
+                if not refusal and ready == "complete" and text:
+                    return final_url, self._status(info, status), info
+                if not refusal and self.clock() >= deadline and (title or text):
+                    return final_url, self._status(info, status), info
             if self.clock() >= deadline:
                 break
-            self.sleep(self.poll_seconds)
+            self._pause(page, self.poll_seconds)
         if state["private_doc"]:
             raise UnsafeUrlError("The browser tried to open a local or private address; refused.")
-        if reason:
-            raise BlockedError(f"The site showed a bot check ({reason}).", url=url, status=status)
+        if refusal:
+            raise BlockedError(refusal, url=url, status=status)
         if info is None or not (str(info.get("title") or "").strip() or str(info.get("text") or "").strip()):
             detail = f" {nav_error}" if nav_error else ""
             raise BlockedError(f"The page showed no readable content in Chrome after "
@@ -374,6 +383,19 @@ class BrowserReader:
             reason = "bot check form is showing"
         return reason
 
+    @staticmethod
+    def _status(info: dict[str, Any], status: int | None) -> int | None:
+        """The HTTP status of the page showing now, or of the first load if Chrome doesn't say."""
+        return info.get("status") or status
+
+    def _refusal(self, info: dict[str, Any], status: int | None) -> str:
+        """Why the page showing now isn't the real content, or ''."""
+        reason = self._challenge(info)
+        if reason:
+            return f"The site showed a bot check ({reason})."
+        now = self._status(info, status)
+        return f"The site answered {now}." if now in BLOCKED_STATUSES else ""
+
     def _browse(self, page: Any) -> None:
         """Read-only scrolling and expanding of posts/comments."""
         for _ in range(max(0, self.scroll_steps)):
@@ -382,21 +404,21 @@ class BrowserReader:
             except Exception:  # noqa: BLE001
                 break
             if self.settle_seconds:
-                self.sleep(self.settle_seconds)
+                self._pause(page, self.settle_seconds)
         for _ in range(2):
             try:
                 clicked = page.evaluate(EXPAND_JS)
             except Exception:  # noqa: BLE001
                 clicked = 0
             if self.settle_seconds:
-                self.sleep(self.settle_seconds)
+                self._pause(page, self.settle_seconds)
             for _ in range(max(1, self.scroll_steps // 2)):
                 try:
                     page.evaluate(SCROLL_JS)
                 except Exception:  # noqa: BLE001
                     break
                 if self.settle_seconds:
-                    self.sleep(self.settle_seconds)
+                    self._pause(page, self.settle_seconds)
             if not clicked:
                 break
 

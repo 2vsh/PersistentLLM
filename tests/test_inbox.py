@@ -58,7 +58,10 @@ def test_inbox_listens_only_on_loopback_and_checks_origin_token_and_host():
         assert status == 200 and json.loads(data)["pages"][0]["url"] == "https://mustang7g.com/threads/x.1/"
         assert headers["access-control-allow-origin"] == ORIGIN
 
-        assert http_call(server.port, "GET", "/needs", {"X-PersistentLLM-Token": TOKEN})[0] == 403  # no Origin
+        # Chrome sends no Origin on an extension's GET: allowed with the token, never for POST.
+        assert http_call(server.port, "GET", "/needs", {"X-PersistentLLM-Token": TOKEN})[0] == 200
+        assert http_call(server.port, "GET", "/needs")[0] == 401
+        assert http_call(server.port, "POST", "/capture", {"X-PersistentLLM-Token": TOKEN}, b"{}")[0] == 403
         assert http_call(server.port, "GET", "/needs", {"Origin": "https://evil.example",
                                                          "X-PersistentLLM-Token": TOKEN})[0] == 403
         assert http_call(server.port, "GET", "/needs", {"Origin": "chrome-extension://nope",
@@ -240,3 +243,81 @@ def test_needs_list_dedupes_prioritises_and_caps_at_ten():
     assert not added and same is task.waiting[3] and same.requests == 2 and same.why == "better why"
     assert task.ordered_waiting()[0] is same
     assert len(task.waiting_pages(T.PAGE_WAITING)) == T.MAX_WAITING_PAGES
+
+
+def send(port, url):
+    body = json.dumps({"url": url, "title": "Thread", "text": "Post text " * 30}).encode()
+    return http_call(port, "POST", "/capture", auth({"Content-Type": "application/json"}), body)
+
+
+def test_section_page_does_not_capture_or_skip_pages_under_it():
+    task = make_task()
+    entry, _ = task.add_waiting("https://lmr.com/products", "Catalog", round=1)
+    server = start(task)
+    try:
+        assert send(server.port, "https://lmr.com/products/bumper")[0] == 404
+    finally:
+        server.stop()
+    entry.status = T.PAGE_SKIPPED
+    assert task.find_waiting("https://lmr.com/products/bumper") is None
+    assert task.find_waiting("https://www.lmr.com/products/") is entry
+
+
+@pytest.fixture
+def listening(monkeypatch):
+    """Run `listen` on a free port; on_wait(port) plays the person on each poll."""
+    ports = []
+
+    class Server(InboxServer):
+        def __init__(self, **kw):
+            super().__init__(**{**kw, "token": TOKEN, "port": 0})
+
+        def start(self):
+            super().start()
+            ports.append(self.port)
+            return self
+
+    monkeypatch.setattr(cli.inbox, "InboxServer", Server)
+
+    def run(task, on_wait):
+        monkeypatch.setattr(cli.time, "sleep", lambda _s: on_wait(ports[-1]))
+        cli.main(["listen", task.id])
+    return run
+
+
+def test_listen_saves_pages_without_running_the_task(listening, capsys):
+    task = make_task()
+    task.add_waiting("https://mustang7g.com/threads/x.1/", "Fitment", round=1)
+    task.status = T.FINISHED
+    task.save()
+    listening(task, lambda port: send(port, "https://mustang7g.com/threads/x.1/"))
+    saved = T.load_task(task.id)
+    assert saved.waiting[0].status == T.PAGE_ARRIVED and saved.requests == 0
+    assert "1 page(s) ready to read" in capsys.readouterr().out
+
+
+def test_listen_does_not_overwrite_a_task_running_elsewhere(listening, capsys):
+    task = make_task()
+    task.add_waiting("https://mustang7g.com/threads/x.1/", "Fitment", round=1)
+    task.save()
+
+    def other_terminal(_port):
+        other = T.load_task(task.id)
+        other.status, other.rounds = T.RUNNING, 7
+        other.save()
+    listening(task, other_terminal)
+    assert T.load_task(task.id).rounds == 7
+    assert "running in another terminal" in capsys.readouterr().out
+
+
+def test_reopen_keeps_old_report_and_leaves_budget_to_read():
+    task = make_task()
+    task.add_waiting("https://mustang7g.com/threads/x.1/", "Fitment", round=1)
+    task.waiting[0].status = T.PAGE_ARRIVED
+    task.status, task.rounds = T.FINISHED, 3
+    task.active_seconds, task.requests = task.scope.max_hours * 3600 + 60, task.scope.max_requests
+    (task.folder / "report.md").write_text("old report", encoding="utf-8")
+    cli._reopen(task)
+    assert task.status == T.STOPPED
+    assert task.active_seconds < task.scope.max_hours * 3600 and task.requests < task.scope.max_requests
+    assert (task.folder / "report-round-3.md").read_text(encoding="utf-8") == "old report"

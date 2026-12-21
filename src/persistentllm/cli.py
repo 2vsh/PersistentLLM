@@ -14,12 +14,14 @@
   persistentllm resume ID        Continue a stopped or paused task
   persistentllm report ID        Print a finished task's report
   persistentllm needs ID         Pages waiting for you to open in Chrome (--skip N to skip one)
+  persistentllm listen ID        Accept pages from the Chrome extension without running the task
   persistentllm pair             Show the Chrome extension pairing token and port
 """
 
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 import time
 
@@ -212,6 +214,7 @@ def _finish(task: T.Task) -> None:
     waiting = task.waiting_pages(T.PAGE_WAITING)
     if waiting:
         print(f"Still waiting for you: {len(waiting)} page(s). See: persistentllm needs {task.id}")
+        print(f"Send them any time with `persistentllm listen {task.id}`, then resume the task.")
 
 
 def cmd_run(args: argparse.Namespace) -> None:
@@ -237,8 +240,29 @@ def cmd_run(args: argparse.Namespace) -> None:
     _finish(task)
 
 
+LISTEN_POLL_SECONDS = 0.5
+REOPEN_HOURS = 0.25
+REOPEN_REQUESTS = 30
+
+
+def _reopen(task: T.Task) -> None:
+    """Let a finished task read pages that arrived after its report, even if its budget is used up."""
+    task.scope.max_hours = max(task.scope.max_hours, task.active_seconds / 3600 + REOPEN_HOURS)
+    task.scope.max_requests = max(task.scope.max_requests, task.requests + REOPEN_REQUESTS)
+    task.status = T.STOPPED
+    report = task.folder / "report.md"
+    if report.exists():
+        shutil.copy2(report, task.folder / f"report-round-{task.rounds}.md")
+    task.save()
+    task.log("reopened", pages=len(task.waiting_pages(T.PAGE_ARRIVED)))
+    print("Reopening this finished task to read the pages you sent. The old report is kept as "
+          f"report-round-{task.rounds}.md.")
+
+
 def cmd_resume(args: argparse.Namespace) -> None:
     task = T.load_task(args.id)
+    if task.status == T.FINISHED and task.waiting_pages(T.PAGE_ARRIVED):
+        _reopen(task)
     if task.status == T.FINISHED:
         print(f"{task.id} is already finished. Read it with: persistentllm report {task.id}")
         return
@@ -340,13 +364,55 @@ def cmd_needs(args: argparse.Namespace) -> None:
         print(f"\nSkip a page you don't want: persistentllm needs {t.id} --skip N")
 
 
+def cmd_listen(args: argparse.Namespace) -> None:
+    """Accept pages for a task that isn't running. Uses no ChatGPT plan usage."""
+    task = T.load_task(args.id)
+    if not task.waiting_pages(T.PAGE_WAITING):
+        print("No pages are waiting for you on this task.")
+        return
+    config = inbox.load_config()
+    try:
+        server = inbox.InboxServer(tasks=[task], token=config["token"], port=config["port"]).start()
+    except OSError:
+        raise PersistentLLMError(f"Port {config['port']} is busy. If a task is running, it is already "
+                                 "accepting pages: use the extension now.") from None
+    print(f"Listening on 127.0.0.1:{server.port} for {len(task.waiting_pages(T.PAGE_WAITING))} page(s):")
+    for w in task.waiting_pages(T.PAGE_WAITING):
+        print(f"  {w.url}")
+    print("Open one in Chrome and press the extension shortcut. Press Ctrl+C when you're done.", flush=True)
+    path = task.folder / "task.json"
+    # The engine is only used to move pages onto the task; it never calls the model here.
+    engine = Engine(task, None, on_event=lambda m: print(m, flush=True), inbox=server)
+    seen = path.stat().st_mtime_ns
+    try:
+        while task.waiting_pages(T.PAGE_WAITING):
+            time.sleep(LISTEN_POLL_SECONDS)
+            if path.stat().st_mtime_ns != seen:   # changed by another terminal: don't overwrite it
+                task = T.load_task(task.id)
+                if task.status == T.RUNNING:
+                    print("This task is running in another terminal now, so listening stopped here.")
+                    return
+                with server.lock:
+                    server.tasks = [task]
+                engine.task = task
+            engine._drain_inbox()
+            seen = path.stat().st_mtime_ns
+    except KeyboardInterrupt:
+        engine._drain_inbox()
+    finally:
+        server.stop()
+    arrived = len(task.waiting_pages(T.PAGE_ARRIVED))
+    print(f"{arrived} page(s) ready to read." + (f" Continue with: persistentllm resume {task.id}"
+                                                if arrived else ""))
+
+
 def cmd_pair(_args: argparse.Namespace) -> None:
     config = inbox.load_config()
     print("Chrome extension pairing (load the `extension/` folder in the PersistentLLM repo):")
     print(f"  Inbox address: http://127.0.0.1:{config['port']}")
     print(f"  Pairing token: {config['token']}")
     print("Paste both into the extension's options page (chrome://extensions > PersistentLLM >")
-    print("Details > Extension options). The inbox listens while `run` or `resume` is active.")
+    print("Details > Extension options). The inbox listens during `run`, `resume` and `listen`.")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -396,6 +462,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("id")
     p.add_argument("--skip", type=int, metavar="N", help="Skip page number N on the list")
     p.set_defaults(fn=cmd_needs)
+    p = sub.add_parser("listen", help="Accept pages from the Chrome extension without running the task")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_listen)
     sub.add_parser("pair", help="Show the Chrome extension pairing token and port").set_defaults(
         fn=cmd_pair)
 
