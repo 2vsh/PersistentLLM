@@ -125,8 +125,45 @@ class Task:
     sources: list[Source] = field(default_factory=list)
     reviews: int = 0            # skeptic reviews run before stopping
     waiting: list[WaitingPage] = field(default_factory=list)   # "needs you" list
+    tokens_in: int = 0          # tokens OpenAI reported; cached is part of in, reasoning of out
+    tokens_cached: int = 0
+    tokens_out: int = 0
+    tokens_reasoning: int = 0
+    token_requests: int = 0     # requests that reported their tokens
 
     # ---------------------------------------------------------------- helpers
+
+    def add_usage(self, usage: Any) -> dict[str, int]:
+        """Add one response's token counts. Returns them, or {} if the response had none."""
+        def count(data: Any, key: str) -> int:
+            value = data.get(key) if isinstance(data, dict) else None
+            return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+        if not isinstance(usage, dict):
+            return {}
+        used = {"input": count(usage, "input_tokens"),
+                "cached": count(usage.get("input_tokens_details"), "cached_tokens"),
+                "output": count(usage, "output_tokens"),
+                "reasoning": count(usage.get("output_tokens_details"), "reasoning_tokens")}
+        if not used["input"] and not used["output"]:
+            return {}
+        self.tokens_in += used["input"]
+        self.tokens_cached += used["cached"]
+        self.tokens_out += used["output"]
+        self.tokens_reasoning += used["reasoning"]
+        self.token_requests += 1
+        return used
+
+    def tokens_text(self) -> str:
+        """Token totals in one line, saying so when some requests didn't report theirs."""
+        if not self.token_requests:
+            return "not recorded"
+        text = (f"{self.tokens_in + self.tokens_out:,} ({self.tokens_in:,} in, "
+                f"{self.tokens_cached:,} of them cached; {self.tokens_out:,} out, "
+                f"{self.tokens_reasoning:,} of them reasoning)")
+        if self.token_requests < self.requests:
+            text += f", from {self.token_requests} of {self.requests} requests"
+        return text
 
     @property
     def folder(self) -> Path:

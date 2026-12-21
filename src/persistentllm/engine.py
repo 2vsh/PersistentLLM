@@ -408,20 +408,29 @@ class Engine:
         task.log("round_end", round=number, gain=self._round_gain, confidence=a.confidence, done=a.done)
         self.on_event(f"  confidence {a.confidence:.0%}, {self._round_gain} new; {a.summary[:200]}")
 
+    def _ask(self, **request: Any) -> Any:
+        """Send one request and save how many tokens it used."""
+        result = self.respond(**request)
+        used = self.task.add_usage(result.usage)
+        if used:
+            self.task.log("tokens", **used)
+            self.task.save()
+        return result
+
     def _call(self, convo: list[dict[str, Any]]) -> Any:
         task = self.task
         tools = list(TOOLS) + ([{"type": "web_search"}] if task.web_search else [])
         task.requests += 1
         try:
-            return self.respond(model=task.model, instructions=WORKER_INSTRUCTIONS, input=convo, tools=tools)
+            return self._ask(model=task.model, instructions=WORKER_INSTRUCTIONS, input=convo, tools=tools)
         except UnsupportedRequest as exc:
             if task.web_search:
                 task.web_search = False
                 task.log("web_search_disabled", error=str(exc))
                 self.on_event("  (built-in web search isn't allowed here; continuing without it)")
                 task.requests += 1
-                return self.respond(model=task.model, instructions=WORKER_INSTRUCTIONS, input=convo,
-                                    tools=list(TOOLS))
+                return self._ask(model=task.model, instructions=WORKER_INSTRUCTIONS, input=convo,
+                                 tools=list(TOOLS))
             raise
 
     def round_brief(self, number: int) -> str:
@@ -659,7 +668,7 @@ class Engine:
         tools = [t for t in TOOLS if t["name"] == "add_work_items"] + REVIEW_TOOLS
         for _ in range(MAX_REVIEW_CALLS):
             task.requests += 1
-            result = self.respond(model=task.model, instructions=REVIEW_INSTRUCTIONS, input=convo, tools=tools)
+            result = self._ask(model=task.model, instructions=REVIEW_INSTRUCTIONS, input=convo, tools=tools)
             if result.text.strip():
                 convo.append({"role": "assistant", "content": result.text})
             calls = result.function_calls
@@ -751,11 +760,12 @@ class Engine:
         task = self.task
         brief = f"# Why work stopped\n{task.stop_reason}\n\n" + self._state_brief(include_open=True)
         task.requests += 1
-        result = self.respond(model=task.model, instructions=REPORT_INSTRUCTIONS, input=brief)
+        result = self._ask(model=task.model, instructions=REPORT_INSTRUCTIONS, input=brief)
         read = sum(1 for x in task.sources if x.ok)
         stats = (f"\n\n---\n_PersistentLLM: {task.rounds} rounds, {task.requests} requests, "
                  f"{task.active_seconds / 60:.0f} min of work, {len(task.findings)} findings, "
                  f"{read} sources read, {task.reviews} reviews. "
+                 f"Tokens: {task.tokens_text()}. "
                  f"Stopped because {task.stop_reason}._\n")
         body = result.text.strip()
         extra = self._report_pages_section()

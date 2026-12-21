@@ -45,10 +45,11 @@ persistentllm run "Research fitment for a Whipple supercharger on an S650 Mustan
 - **Scope as settings.** `--hours 5`, `--max-requests 300`, `--until confident,diminishing` (or `time`), `--confidence 0.95`, `--depth quick|thorough|exhaustive`. Settings always win over plain words.
 - **How it works.** Round 1 breaks the task into a plan of questions. Every round after that works the most important open questions, records findings with sources and confidence, adds follow-up questions, and ends with an honest self-check of its confidence and the gaps left. It stops when your scope says so, then writes a detailed report with sources, risks, conflicting info and open questions.
 - **Nothing is lost.** Everything is saved as it happens. Ctrl+C stops it, and `persistentllm resume ID` continues it. When your ChatGPT usage limit is hit, it waits (30, then 60, then 120 minutes) and carries on. Waiting doesn't count against your time limit. Use `--no-wait` to pause and exit instead.
+- **Tokens.** `show` and the report give the task's total tokens as reported by OpenAI. If some requests didn't report theirs (such as those made before this was added), it says how many are counted. The short request that reads your scope before a task starts isn't counted. For how much of your plan's limits is used, see ChatGPT > Settings > Usage.
 
 ```bash
 persistentllm tasks          # list tasks
-persistentllm show ID        # plan, findings, remaining gaps (an ID prefix works)
+persistentllm show ID        # plan, findings, tokens used, remaining gaps (an ID prefix works)
 persistentllm resume ID      # continue; --hours 2 gives it 2 more hours
 persistentllm report ID      # print the final report
 persistentllm needs ID       # pages waiting for you to open in Chrome (--skip N skips one)
@@ -56,7 +57,7 @@ persistentllm listen ID      # accept pages from the Chrome extension without ru
 persistentllm pair           # show the Chrome extension pairing token and port
 ```
 
-Each task's files are in `<data folder>/tasks/<ID>/`: `task.json` (state), `log.jsonl` (what happened), `report.md`, and `pages/` (pages you opened for it).
+Each task's files are in `<data folder>/tasks/<ID>/`: `task.json` (state), `log.jsonl` (what happened, with the tokens each request used), `report.md`, and `pages/` (pages you opened for it).
 
 **Research depth.** The model searches with OpenAI's built-in web search, then reads the pages that matter in full with its own reader: HTML pages, PDFs (it can jump to pages, for example install instructions), and whole Reddit threads with every comment. It only reads public sites, never local or private network addresses. Every page it reads is logged in the task's sources, and the report marks which sources were read in full and how each was read (fast reader, browser, or opened by you).
 

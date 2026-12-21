@@ -4,6 +4,7 @@ import json
 import pytest
 
 from persistentllm import storage, tasks as T
+from persistentllm.cli import main
 from persistentllm.client import Result
 from persistentllm.engine import Engine, start_task
 from persistentllm.errors import UnsupportedRequest, UsageLimitReached
@@ -577,3 +578,41 @@ def test_opened_page_gets_one_round_before_finishing(read_it, during_review):
     Engine(task, model, on_event=lambda _m: None, inbox=OnePageInbox(ready)).run()
     assert task.status == T.FINISHED and task.rounds == 2
     assert task.waiting[0].status == (T.PAGE_READ if read_it else T.PAGE_ARRIVED)
+
+
+# ------------------------------------------------------------------ tokens
+
+USAGE = {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 400},
+         "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 20}, "total_tokens": 1050}
+
+
+def test_tokens_from_rounds_review_and_report_are_counted_logged_and_shown(isolated_home, capsys):
+    model = ScriptedModel([result(finish(0.99, done=True))] * 3)
+
+    def respond(**kw):
+        r = model(**kw)
+        return Result(text=r.text, output=r.output, usage=USAGE)
+
+    task = Engine(make_task(), respond, on_event=lambda _: None).run()
+    n = len(model.requests)
+    assert task.reviews and task.requests == task.token_requests == n
+    saved = T.load_task(task.id)
+    assert (saved.tokens_in, saved.tokens_cached, saved.tokens_out, saved.tokens_reasoning) == (
+        1000 * n, 400 * n, 50 * n, 20 * n)
+    log = [json.loads(x) for x in (task.folder / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert sum(e["input"] + e["output"] for e in log if e["event"] == "tokens") == 1050 * n
+    assert f"Tokens: {1050 * n:,} (" in (task.folder / "report.md").read_text(encoding="utf-8-sig")
+    main(["show", task.id])
+    out = capsys.readouterr().out
+    assert f"Tokens: {1050 * n:,} (" in out and "requests)" not in out
+
+
+def test_tokens_say_when_some_requests_were_not_counted():
+    task = make_task()
+    task.requests = 113
+    assert task.tokens_text() == "not recorded"
+    for bad in (None, {}, [], {"total_tokens": 5}, {"input_tokens": "9", "output_tokens": None}):
+        assert task.add_usage(bad) == {}
+    task.requests += 1
+    task.add_usage({"input_tokens": 1000, "input_tokens_details": None, "output_tokens": 50})
+    assert task.tokens_text().endswith("from 1 of 114 requests") and task.tokens_text().startswith("1,050 ")

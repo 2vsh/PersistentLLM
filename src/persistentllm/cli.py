@@ -299,6 +299,7 @@ def cmd_show(args: argparse.Namespace) -> None:
     print(f"Scope: {t.scope.describe()}")
     print(f"Rounds {t.rounds}, requests {t.requests}, {t.active_seconds / 60:.0f} min of work, "
           f"confidence {t.last_confidence:.0%}")
+    print(f"Tokens: {t.tokens_text()}")
     print(f"Files: {t.folder}\n")
     print("Questions:")
     for i in t.items:
