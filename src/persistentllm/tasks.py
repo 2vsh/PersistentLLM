@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import storage
+from .matching import canonical_url, loose_url_match
 from .scope import Scope
 
 # Task statuses
@@ -25,6 +26,25 @@ WAITING = "waiting_for_limit"   # paused on a ChatGPT usage limit; resumes later
 STOPPED = "stopped"             # you stopped it; resume any time
 FINISHED = "finished"
 FAILED = "failed"
+
+# How a page was read
+VIA_FAST = "fast"       # the built-in httpx reader
+VIA_BROWSER = "browser" # visible Chrome through Playwright
+VIA_USER = "user"       # opened by you in your own Chrome, sent by the extension
+
+VIA_LABELS = {VIA_FAST: "fast reader", VIA_BROWSER: "browser", VIA_USER: "opened by you"}
+
+
+def via_label(via: str) -> str:
+    return VIA_LABELS.get(via or VIA_FAST, via)
+
+
+# Pages that need the person to open them ("needs you" list)
+PAGE_WAITING = "waiting"
+PAGE_SKIPPED = "skipped"
+PAGE_ARRIVED = "arrived"   # sent by the extension, waiting for the model to read it
+PAGE_READ = "read"         # the model read it with fetch_page
+MAX_WAITING_PAGES = 10
 
 
 @dataclass
@@ -64,6 +84,22 @@ class Source:
     chars: int = 0
     ok: bool = True
     error: str = ""
+    via: str = ""               # fast | browser | user (how the page was read)
+
+
+@dataclass
+class WaitingPage:
+    url: str
+    why: str = ""               # why it matters for the task
+    status: str = PAGE_WAITING  # waiting | skipped | arrived | read
+    error: str = ""             # why the reader couldn't open it
+    round: int = 0              # research round that asked for it
+    added_at: float = 0.0
+    requests: int = 1           # how many times the model asked for it
+    title: str = ""
+    final_url: str = ""         # the address it was opened at (after redirects)
+    page_id: str = ""           # saved copy: pages/<page_id>.json
+    delivered_at: float = 0.0
 
 
 @dataclass
@@ -88,6 +124,7 @@ class Task:
     web_search: bool = True
     sources: list[Source] = field(default_factory=list)
     reviews: int = 0            # skeptic reviews run before stopping
+    waiting: list[WaitingPage] = field(default_factory=list)   # "needs you" list
 
     # ---------------------------------------------------------------- helpers
 
@@ -115,6 +152,68 @@ class Task:
                 return
         self.sources.append(source)
 
+    # ---------------------------------------------------------------- needs you
+
+    def ordered_waiting(self) -> list[WaitingPage]:
+        """The "needs you" list, most useful first: most requested first, then the
+        order the model asked for them."""
+        indexed = list(enumerate(self.waiting))
+        indexed.sort(key=lambda pair: (-pair[1].requests, pair[1].round, pair[0]))
+        return [w for _, w in indexed]
+
+    def waiting_pages(self, status: str | None = None) -> list[WaitingPage]:
+        return [w for w in self.ordered_waiting() if status is None or w.status == status]
+
+    def find_waiting(self, url: str) -> WaitingPage | None:
+        """Find the entry for a URL, preferring an exact normalized match over a loose one."""
+        key = canonical_url(url)
+        candidates = list(self.waiting)
+        for w in candidates:
+            if canonical_url(w.url) == key or (w.final_url and canonical_url(w.final_url) == key):
+                return w
+        loose = [w for w in candidates
+                 if loose_url_match(url, w.url) or (w.final_url and loose_url_match(url, w.final_url))]
+        return loose[0] if len(loose) == 1 else None
+
+    def add_waiting(self, url: str, why: str, error: str = "", round: int = 0,
+                    now: float = 0.0) -> tuple[WaitingPage | None, bool]:
+        """Add a blocked page to the needs-you list, or bump an existing entry.
+
+        Returns (entry or None if the list is full, was_added).
+        """
+        existing = self.find_waiting(url)
+        if existing is not None:
+            if existing.status == PAGE_WAITING:
+                existing.requests += 1
+                if why:
+                    existing.why = why
+                if error:
+                    existing.error = error
+            return existing, False
+        if len(self.waiting_pages(PAGE_WAITING)) >= MAX_WAITING_PAGES:
+            return None, False
+        entry = WaitingPage(url=url, why=why, error=error, round=round, added_at=now)
+        self.waiting.append(entry)
+        return entry, True
+
+    def touch_waiting(self, entry: WaitingPage, why: str = "") -> None:
+        if entry.status == PAGE_WAITING:
+            entry.requests += 1
+            if why:
+                entry.why = why
+
+    def next_page_id(self) -> str:
+        folder = self.folder / "pages"
+        count = 0
+        if folder.exists():
+            count = sum(1 for p in folder.iterdir() if p.is_file() and p.name.startswith("page-"))
+        return f"page-{count + 1}"
+
+    def delivered_page(self, entry: WaitingPage) -> dict[str, Any] | None:
+        if not entry.page_id:
+            return None
+        return storage.read_json(self.folder / "pages" / f"{entry.page_id}.json")
+
     @property
     def last_confidence(self) -> float:
         return self.assessments[-1].confidence if self.assessments else 0.0
@@ -130,10 +229,11 @@ class Task:
     def from_dict(cls, data: dict[str, Any]) -> "Task":
         data = dict(data)
         data["scope"] = Scope.from_dict(data.get("scope", {}))
-        data["items"] = [WorkItem(**i) for i in data.get("items", [])]
-        data["findings"] = [Finding(**f) for f in data.get("findings", [])]
-        data["assessments"] = [Assessment(**a) for a in data.get("assessments", [])]
-        data["sources"] = [Source(**x) for x in data.get("sources", [])]
+        data["items"] = [_from_fields(WorkItem, i) for i in data.get("items", [])]
+        data["findings"] = [_from_fields(Finding, f) for f in data.get("findings", [])]
+        data["assessments"] = [_from_fields(Assessment, a) for a in data.get("assessments", [])]
+        data["sources"] = [_from_fields(Source, x) for x in data.get("sources", [])]
+        data["waiting"] = [_from_fields(WaitingPage, w) for w in data.get("waiting", []) or []]
         known = cls.__dataclass_fields__
         return cls(**{k: v for k, v in data.items() if k in known})
 
@@ -146,6 +246,14 @@ class Task:
         line = json.dumps({"t": round(time.time(), 3), "event": event, **data}, ensure_ascii=False)
         with open(self.folder / "log.jsonl", "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
+
+
+def _from_fields(cls: type, data: dict[str, Any]) -> Any:
+    """Build a dataclass from saved JSON, ignoring unknown keys and filling missing ones."""
+    known = cls.__dataclass_fields__
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected an object for {cls.__name__}")
+    return cls(**{k: v for k, v in data.items() if k in known})
 
 
 def tasks_dir() -> Path:
