@@ -105,10 +105,16 @@ async function captureActiveTab() {
     showBadge("off", "#666666");
     return;
   }
-  if (!pages.length) return; // nothing waiting: ignore
+  if (!pages.length) {
+    showBadge("0", "#666666"); // connected, but nothing is waiting
+    return;
+  }
 
   const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (!tab || tab.id == null) return;
+  if (!tab || tab.id == null) {
+    showBadge("n/a", "#666666");
+    return;
+  }
   let tabUrl = tab.url || "";
   if (!tabUrl) {
     try {
@@ -118,10 +124,14 @@ async function captureActiveTab() {
       });
       tabUrl = (res && res[0] && res[0].result) || "";
     } catch (e) {
+      showBadge("n/a", "#666666"); // a page Chrome doesn't let extensions read
       return;
     }
   }
-  if (!findOnList(tabUrl, pages)) return; // ignore every tab that isn't on the list
+  if (!findOnList(tabUrl, pages)) { // nothing is read or sent from a tab that isn't on the list
+    showBadge("n/a", "#666666");
+    return;
+  }
 
   let page;
   try {

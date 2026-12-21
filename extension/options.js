@@ -47,7 +47,8 @@ async function check() {
       list.appendChild(li);
     }
   } catch (e) {
-    $("status").textContent = "Can't reach PersistentLLM on 127.0.0.1. Is a task running?";
+    $("status").textContent = "Nothing is listening on this port. "
+      + "Start a task, or run: persistentllm listen ID";
   }
 }
 

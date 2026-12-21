@@ -18,8 +18,7 @@
   "commands": {
     "capture-page": {
       "suggested_key": {
-        "default": "Ctrl+Shift+Y",
-        "mac": "Command+Shift+Y"
+        "default": "Alt+Shift+S"
       },
       "description": "Send this page to PersistentLLM and open the next waiting page"
     }
